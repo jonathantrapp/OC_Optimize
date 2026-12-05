@@ -185,6 +185,11 @@ def stop(_signum, _frame):
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        # A legacy Windows console code page must never turn a status line
+        # into a crash in the middle of a hardware campaign.
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     args = parser().parse_args(argv)
     try:
         if args.command == "hardware-check":

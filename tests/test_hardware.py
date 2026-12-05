@@ -540,5 +540,20 @@ class ThreeDMarkImportTests(unittest.TestCase):
                 import_3dmark(db, path, "Steel Nomad", "x")
 
 
+class ConsoleTests(unittest.TestCase):
+    def test_cli_survives_a_legacy_windows_console_code_page(self):
+        import io
+
+        from oc_optimize.__main__ import main
+
+        buffer = io.BytesIO()
+        stream = io.TextIOWrapper(buffer, encoding="cp1252", errors="strict")
+        with patch("sys.stdout", stream):
+            self.assertEqual(main(["estimate", "--voltage-points", "2"]), 0)
+            print("Profile cap-900mV: passed \u2192 tier daily-candidate")
+            stream.flush()
+        self.assertIn(b"passed ? tier", buffer.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

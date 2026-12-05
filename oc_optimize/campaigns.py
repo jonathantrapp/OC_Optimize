@@ -164,7 +164,7 @@ def validate(args):
         save_result(session.db, profile.get("campaign") or "profile", "profile-validation",
                     {"profile": profile, "trial": record["id"], "outcome": record["outcome"]})
     write_profile(profile, Path(args.profile).parent)
-    print(f"Profile {profile['name']}: {record['outcome']} → tier {profile['tier']}")
+    print(f"Profile {profile['name']}: {record['outcome']} -> tier {profile['tier']}")
 
 
 def single_trial(args):
