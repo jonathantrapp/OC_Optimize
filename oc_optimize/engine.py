@@ -4,8 +4,15 @@ from dataclasses import asdict
 from statistics import mean, median, pstdev
 
 from .model import (
-    AMBIENTS, CORE_STEP, MEMORY_STEP, WORKLOADS, Limits, ScanError, Setting,
-    check_readback, temperature_or_power_fault,
+    AMBIENTS,
+    CORE_STEP,
+    MEMORY_STEP,
+    WORKLOADS,
+    Limits,
+    ScanError,
+    Setting,
+    check_readback,
+    temperature_or_power_fault,
 )
 from .search import champions, joint_grid, next_boundary, pareto, propose
 from .watchdog import Watchdog

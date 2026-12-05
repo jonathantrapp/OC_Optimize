@@ -1,13 +1,13 @@
 """NVOC CLI interface pinned to the audited tag. No NVIDIA ABI is defined here."""
 
-from datetime import datetime, timezone
 import json
 import os
-from pathlib import Path
 import platform
 import re
 import subprocess
 import time
+from datetime import UTC, datetime
+from pathlib import Path
 
 from .model import ScanError, finite_number
 
@@ -22,7 +22,7 @@ OFFSETS = {"core": (0, 15, 30), "memory": (0, 100, 200)}
 
 
 def utc_now():
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def require_windows():
