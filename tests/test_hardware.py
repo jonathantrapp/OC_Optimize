@@ -3,14 +3,19 @@
 import json
 import tempfile
 import unittest
+from dataclasses import asdict, replace
 from pathlib import Path
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, TimeoutExpired
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from oc_optimize.hardware import (
     EXPECTED_PCI,
     EXPECTED_SUBSYSTEM,
+    PROTECTION_KEYS,
+    Baseline,
+    HardwareSession,
+    TrialSpec,
     curve_target,
     operating_point,
     parse_entry,
@@ -148,6 +153,22 @@ class NvocAdapterTests(unittest.TestCase):
             parse_envelope(envelope("get-uuid", GPU, [{}]), "get-uuid")
         with self.assertRaises(ScanError):
             parse_envelope(envelope("get-uuid", GPU), "get-status")
+
+    def test_failed_invocation_keeps_stdout_and_stderr(self):
+        cases = (
+            CompletedProcess([], 1, "NVAPI access denied", "stderr explanation"),
+            CompletedProcess([], 0, '{"ok": false, "error": "NVAPI access denied"}', "stderr explanation"),
+            TimeoutExpired([], 8, output=b"NVAPI access denied", stderr=b"stderr explanation"),
+        )
+        for result in cases:
+            with self.subTest(result=result), tempfile.TemporaryDirectory() as folder:
+                nvoc, run = self.nvoc(folder, [])
+                run.side_effect = [result]
+                with self.assertRaises(ControlFailure) as caught:
+                    nvoc.read("get-status")
+                self.assertIn("stdout:", str(caught.exception))
+                self.assertIn("NVAPI access denied", str(caught.exception))
+                self.assertIn("stderr: stderr explanation", str(caught.exception))
 
     def test_previous_interface_is_rejected(self):
         with tempfile.TemporaryDirectory() as folder, patch("oc_optimize.nvoc.subprocess.run") as run:
@@ -423,6 +444,43 @@ class SearchAndProfileTests(unittest.TestCase):
         # infeasible flattening is rejected rather than clamped.
         with self.assertRaisesRegex(ScanError, "infeasible"):
             build_curve([*points, VfPoint(9, 1200, 2500, 2500, 0)], recommendations, 700.0, 30)
+
+
+class CurveReadbackTests(unittest.TestCase):
+    def setUp(self):
+        self.stock = [VfPoint(i, 700 + i * 6.25, 1200 + i * 7.5, 1200 + i * 7.5, 0) for i in range(127)]
+        self.shifted = [replace(point, frequency_mhz=point.frequency_mhz - 30, delta_mhz=-30)
+                        for point in self.stock]
+        protection = dict.fromkeys(PROTECTION_KEYS, 0)
+        self.driver = SimpleNamespace(curve=lambda: self.shifted, offsets=lambda: {"core": -30, "memory": 0},
+                                      lock_mv=lambda: None, read=lambda _command: protection)
+        self.session = HardwareSession(None, self.driver, "stressor")
+        self.session.baseline = Baseline({}, protection, [asdict(point) for point in self.stock], {}, 220.0)
+        self.spec = TrialSpec("gate", "gate", (), 5, core_mhz=-30)
+
+    def test_full_coupled_curve_and_p0_offset_match(self):
+        self.assertEqual(self.session.verify_applied(self.spec, initial=True)["curve_core_mhz"], -30)
+
+    def test_mismatched_p0_fails_even_with_correct_curve(self):
+        self.driver.offsets = lambda: {"core": 0, "memory": 0}
+        with self.assertRaisesRegex(ControlFailure, "P0 offset readback"):
+            self.session.verify_applied(self.spec)
+
+    def test_partial_shift_wrong_frequency_and_missing_point_fail(self):
+        variants = (
+            self.shifted[:-1] + self.stock[-1:],
+            self.shifted[:-1] + [replace(self.shifted[-1], frequency_mhz=self.stock[-1].frequency_mhz)],
+            self.shifted[:-1],
+        )
+        for curve in variants:
+            with self.subTest(last_point=curve[-1]), patch.object(self.driver, "curve", return_value=curve):
+                with self.assertRaisesRegex(ControlFailure, "V/F point"):
+                    self.session.verify_applied(self.spec)
+
+    def test_coupled_curve_cannot_revert_to_independent_readback_mid_trial(self):
+        self.driver.curve = lambda: self.stock
+        with self.assertRaisesRegex(ControlFailure, "V/F point readback"):
+            self.session.verify_applied(self.spec, curve_core_mhz=-30)
 
 
 class WatchdogCoreTests(unittest.TestCase):

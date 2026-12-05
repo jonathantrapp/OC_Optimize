@@ -160,6 +160,8 @@ def verify_stock(driver, baseline=None, envelope=None):
     curve = driver.curve()
     if changed := curve_deltas(curve):
         raise ControlFailure(f"V/F curve has non-stock point offsets: {changed}")
+    if baseline is not None and [asdict(point) for point in curve] != baseline.curve:
+        raise ControlFailure("V/F curve differs from the stock baseline")
     if driver.lock_mv() is not None:
         raise ControlFailure("A voltage lock is active")
     driver.verify_offsets(0, 0)
@@ -449,7 +451,7 @@ class HardwareSession:
                 key = name if name not in record["results"] else f"{name}#{position}"
                 record["results"][key] = self.run_workload(record, WORKLOADS[name], spec, cursor, seconds=seconds)
                 if spec.experimental:
-                    self.verify_applied(spec)
+                    self.verify_applied(spec, curve_core_mhz=record["readback"]["curve_core_mhz"])
             if self.events.cursor() != cursor:
                 raise DriverReset("New Windows display-driver reset event")
             record["outcome"] = "passed"
@@ -507,7 +509,7 @@ class HardwareSession:
         record["readback"] = self.verify_applied(spec, initial=True)
         write_record(self.db, record, "pending")
 
-    def verify_applied(self, spec, initial=False):
+    def verify_applied(self, spec, initial=False, *, curve_core_mhz=None):
         """Every knob must read back exactly; anything else is a control failure,
         except a silent revert to stock after load has run, which is how a
         recovered driver reset presents itself. Immediately after the writes
@@ -515,22 +517,43 @@ class HardwareSession:
         curve = self.driver.curve()
         self.watchdog.heartbeat()
         deltas = curve_deltas(curve)
-        wanted = {point: float(mhz) for point, mhz in spec.points.items() if mhz}
         offsets = self.driver.offsets()
         self.watchdog.heartbeat()
         lock = self.driver.lock_mv()
         self.watchdog.heartbeat()
-        expected_lock = None
-        if spec.lock_point is not None:
-            expected_lock = next(p.voltage_mv for p in curve if p.index == spec.lock_point)
-        if not deltas and offsets == {"core": 0, "memory": 0} and lock is None and spec.experimental:
+        stock = {point["index"]: point for point in self.baseline.curve}
+        if stock.keys() != {point.index for point in curve} or any(
+            (point.voltage_mv, point.default_mhz) != (stock[point.index]["voltage_mv"], stock[point.index]["default_mhz"])
+            for point in curve
+        ):
+            raise ControlFailure("V/F point indices, voltages or default frequencies differ from stock")
+        if any(mhz and index not in stock for index, mhz in spec.points.items()):
+            raise ControlFailure("Requested V/F offset refers to a point outside the stock curve")
+        stock_frequencies = all(point.frequency_mhz == stock[point.index]["frequency_mhz"] for point in curve)
+        if not deltas and stock_frequencies and offsets == {"core": 0, "memory": 0} and lock is None and spec.experimental:
             if initial:
                 raise ControlFailure("NVOC acknowledged the writes but the readback is stock")
             raise DriverReset("Candidate settings reverted to stock without a request (driver reset)")
-        if deltas != wanted:
-            raise ControlFailure(f"V/F point readback {deltas} differs from {wanted}")
         if offsets != {"core": spec.core_mhz, "memory": spec.memory_mhz}:
             raise ControlFailure(f"P0 offset readback {offsets} differs from the request")
+        # Some drivers fold the P0 core offset into every graphics V/F row.
+        # Require one consistent interpretation for the entire curve and trial.
+        candidates = (0, spec.core_mhz) if curve_core_mhz is None else (curve_core_mhz,)
+        for core_mhz in candidates:
+            for point in curve:
+                expected = core_mhz + spec.points.get(point.index, 0)
+                if (point.delta_mhz != expected
+                        or point.frequency_mhz != stock[point.index]["frequency_mhz"] + expected):
+                    break
+            else:
+                curve_core_mhz = core_mhz
+                break
+        else:
+            raise ControlFailure(f"V/F point readback does not match the requested curve (point {point.index}: "
+                                 f"delta {point.delta_mhz} MHz instead of {expected} MHz, "
+                                 f"frequency {point.frequency_mhz} MHz instead of "
+                                 f"{stock[point.index]['frequency_mhz'] + expected} MHz)")
+        expected_lock = stock[spec.lock_point]["voltage_mv"] if spec.lock_point is not None else None
         if (lock is None) != (expected_lock is None) or (lock is not None and abs(lock - expected_lock) > .5):
             raise ControlFailure(f"Voltage lock readback {lock} mV differs from {expected_lock} mV")
         settings = self.driver.read("get-settings")
@@ -539,7 +562,8 @@ class HardwareSession:
         for key in ("voltage_boost", "sensor_limits", "power_limits", "overvolt"):
             if plane[key] != self.baseline.protection[key]:
                 raise ControlFailure(f"NVAPI protection plane changed during the trial: {key}")
-        return {"points": {str(k): v for k, v in deltas.items()}, "offsets": offsets, "lock_mv": lock}
+        return {"points": {str(k): v for k, v in deltas.items()}, "offsets": offsets, "lock_mv": lock,
+                "curve_core_mhz": curve_core_mhz}
 
     def idle(self, record, seconds, spec, cursor):
         """Load-transition gap: settings must survive and telemetry stay valid."""
@@ -552,7 +576,7 @@ class HardwareSession:
             self.guard(record["id"])
             self.sleep(SAMPLE_INTERVAL_S)
         if spec.experimental:
-            self.verify_applied(spec)
+            self.verify_applied(spec, curve_core_mhz=record["readback"]["curve_core_mhz"])
 
     def run_workload(self, record, workload, spec, cursor, persist=True, seconds=None):
         seconds = seconds or spec.seconds
