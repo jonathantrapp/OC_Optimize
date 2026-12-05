@@ -122,7 +122,27 @@ function graph(canvas, series, {x, y, xLabel, yLabel, limits = []}) {
   context.restore();
 }
 
+function hardwareChart(hw) {
+  const curve = hw?.vf?.curve ?? [];
+  const canvas = $("hw-curve-chart");
+  if (!curve.length) {
+    canvas.hidden = true;
+    return;
+  }
+  canvas.hidden = false;
+  const stable = curve.map((r) => [r.voltage_mv, r.confirmed_offset_mhz === null ? null : r.stock_mhz + r.confirmed_offset_mhz]);
+  const recommended = curve.map((r) => [r.voltage_mv, r.recommended_offset_mhz === null ? null : r.stock_mhz + r.recommended_offset_mhz]);
+  const values = curve.map((r) => r.stock_mhz).concat(stable.map((p) => p[1]).filter(Number.isFinite));
+  graph(canvas, [
+    {points: curve.map((r) => [r.voltage_mv, r.stock_mhz]), color: colors.gray},
+    {points: recommended, color: colors.orange},
+    {points: stable.filter((p) => p[1] !== null), color: colors.lime},
+  ], {x: [curve[0].voltage_mv, curve.at(-1).voltage_mv], y: [Math.min(...values) - 30, Math.max(...values) + 30],
+    xLabel: "Voltage (mV) · gray stock · orange recommended · green confirmed", yLabel: "MHz"});
+}
+
 function charts(data) {
+  hardwareChart(data?.hardware);
   const curve = data?.curve ?? [];
   const samples = data?.samples ?? [];
   const limits = data?.experiment?.config.limits ?? {core_c: 80, hotspot_c: 95};
@@ -137,6 +157,45 @@ function charts(data) {
     x: [0, Math.max(4, samples.length)], y: [20, Math.max(100, ...samples.map((s) => s.hotspot_c ?? s.core_c))],
     xLabel: "Sample", yLabel: "°C", limits: [[limits.core_c, colors.lime], [limits.hotspot_c, colors.orange]],
   });
+}
+
+function knobs(r) {
+  const parts = [];
+  if (r.lock_point !== null && r.lock_point !== undefined) parts.push(`lock pt ${r.lock_point}`);
+  const points = Object.entries(r.points ?? {});
+  if (points.length === 1) parts.push(`pt ${points[0][0]} ${points[0][1] > 0 ? "+" : ""}${points[0][1]} MHz`);
+  else if (points.length) parts.push(`${points.length}-point curve`);
+  if (r.core_offset_mhz) parts.push(`core ${r.core_offset_mhz > 0 ? "+" : ""}${r.core_offset_mhz}`);
+  if (r.memory_offset_mhz) parts.push(`mem +${r.memory_offset_mhz}`);
+  return parts.join(" · ") || "stock";
+}
+
+function hardware(hw) {
+  const gate = hw?.gate;
+  const node = $("hw-gate");
+  node.dataset.passed = gate ? String(gate.passed) : "";
+  node.textContent = gate
+    ? `Integration test ${gate.passed ? "PASSED" : "FAILED"} · ${gate.created} · stock loaded peak ${unit(gate.stock_peak_voltage_mv, " mV", 1)} · factory limit ${unit(gate.factory_limit_w, " W")}`
+    : "No integration test recorded · experimental writes disabled";
+  const curve = hw?.vf?.curve ?? [];
+  const measured = curve.filter((r) => r.coverage);
+  table("hw-vf-rows", measured, [(r) => r.index, (r) => unit(r.voltage_mv, " mV", 1), (r) => unit(r.stock_mhz, " MHz"),
+    (r) => unit(r.screened_offset_mhz, " MHz"), (r) => unit(r.first_failed_offset_mhz, " MHz"),
+    (r) => unit(r.confirmed_offset_mhz, " MHz"), (r) => r.coverage], "No V/F characterization yet");
+  const vram = hw?.vram;
+  text("hw-vram-caption", vram ? `VRAM probes · screened ${unit(vram.screened_stable_mhz, "")} · heat-soaked ${unit(vram.heat_soaked_mhz, "")} (NVAPI P0 delta MHz)` : "VRAM probes (NVAPI P0 delta)");
+  table("hw-vram-rows", vram?.probes ?? [], [(r) => unit(r.offset_mhz, " MHz"), (r) => r.outcome,
+    (r) => unit(r.work_rate_ratio, "×", 3)], "No VRAM characterization yet");
+  table("hw-profile-rows", hw?.profiles ?? [], [(r) => r.name, (r) => r.tier, (r) => (r.roles ?? []).join(", "),
+    (r) => unit(r.cap_mv, " mV", 1), (r) => unit(r.cap_mhz, " MHz"), (r) => unit(r.margin_mhz, " MHz"),
+    (r) => unit(r.memory_offset_mhz, " MHz"), (r) => (r.validation ?? []).map((v) => v.outcome).join(", ") || "not validated"],
+    "No hardware profiles yet");
+  table("hardware-rows", hw?.trials ?? [], [(r) => r.id.slice(0, 8), (r) => r.phase, (r) => r.tier, knobs,
+    (r) => unit(r.peak_voltage_mv, " mV", 1), (r) => unit(r.median_clock_mhz, " MHz"),
+    (r) => unit(r.peak_core_c, " °C", 1), (r) => unit(r.peak_hotspot_c, " °C", 1), (r) => unit(r.peak_board_w, " W", 1),
+    (r) => r.fault ?? r.outcome ?? r.state], "No supervised hardware trials in this database");
+  table("hw-event-rows", hw?.events ?? [], [(r) => r.at, (r) => r.source, (r) => (r.trial_id ?? "").slice(0, 8),
+    (r) => r.detail], "No watchdog or recovery events");
 }
 
 function render(data) {
@@ -195,10 +254,7 @@ function render(data) {
   }
   table("history-rows", data.history ?? [], [(r) => r.date, (r) => r.benchmark, (r) => r.configuration,
     (r) => r.score, (r) => r.provenance], "No historical benchmarks imported");
-  table("hardware-rows", data.hardware_trials ?? [], [(r) => r.id.slice(0, 8),
-    (r) => unit(r.offsets_mhz.core, " MHz"), (r) => unit(r.offsets_mhz.memory, " MHz"),
-    (r) => unit(r.peak_core_c, " °C", 1), (r) => unit(r.peak_hotspot_c, " °C", 1),
-    (r) => r.sample_count, (r) => r.fault ?? r.state], "No supervised hardware trials in this database");
+  hardware(data.hardware);
   charts(data);
 }
 

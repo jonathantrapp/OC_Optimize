@@ -118,3 +118,70 @@ def champions(items):
             pair[1]["performance"] ** .45 * pair[1]["efficiency"] ** .35 * pair[1]["stability"] ** .20
         )),
     }
+
+
+class Bracket:
+    """Adaptive bracketing of a pass/fail boundary on a discrete grid.
+
+    ``low``/``high`` are the authorized bounds (snapped inward to the grid),
+    ``step`` the resolution and ``hint`` the first probe (for example the
+    neighbouring voltage bin's result). Passes expand geometrically toward
+    ``high`` until the first failure; failures before any pass descend
+    geometrically toward ``low``; once both are known the bracket is bisected
+    to one step. An inconclusive probe (operating point not reached) ends the
+    search. A failure below a pass caps the stable value conservatively.
+    """
+
+    def __init__(self, low, high, step, hint=0):
+        if step <= 0 or low > high:
+            raise ValueError("Invalid bracket")
+        self.step = step
+        self.low = -((-low) // step) * step
+        self.high = high // step * step
+        self.hint = min(self.high, max(self.low, hint // step * step))
+        self.passed, self.failed, self.inconclusive = set(), set(), set()
+
+    def record(self, value, outcome):
+        {"pass": self.passed, "fail": self.failed, "inconclusive": self.inconclusive}[outcome].add(value)
+
+    @property
+    def ceiling(self):
+        return min(self.failed, default=None)
+
+    @property
+    def stable(self):
+        """Largest passing value below every observed failure."""
+        cap = self.ceiling
+        return max((v for v in self.passed if cap is None or v < cap), default=None)
+
+    def next(self):
+        if self.inconclusive:
+            return None
+        lo, hi = self.stable, self.ceiling
+        if lo is None and hi is None:
+            return self.hint
+        if lo is None:
+            if hi <= self.low:
+                return None
+            value = max(self.low, hi - self.step * 2 ** (len(self.failed) - 1))
+            return value // self.step * self.step if value not in self.failed else None
+        if hi is None:
+            if lo >= self.high:
+                return None
+            streak = sum(1 for v in self.passed if v >= self.hint)
+            return min(self.high, lo + self.step * 2 ** max(0, streak - 1))
+        if hi - lo <= self.step:
+            return None
+        return (lo + hi) // 2 // self.step * self.step
+
+    @property
+    def status(self):
+        if self.inconclusive and self.stable is None:
+            return "unreachable"
+        if self.inconclusive:
+            return "partially reachable"
+        if self.stable is None:
+            return "failed at lower bound" if self.ceiling is not None else "untested"
+        if self.ceiling is None:
+            return "passed to authorized maximum" if self.stable >= self.high else "open"
+        return "bracketed" if self.ceiling - self.stable <= self.step else "open"

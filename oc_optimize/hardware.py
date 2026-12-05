@@ -1,4 +1,16 @@
-"""Explicitly supervised Windows bring-up with a durable rollback record."""
+"""Supervised Windows hardware session with a durable rollback journal.
+
+Every experimental write follows the same sequence:
+
+1. verify identity, stock state, protection planes and start temperature;
+2. journal the pending trial and the attempted write scope *before* writing;
+3. arm the independent hardware watchdog (separate process);
+4. apply, then verify every knob by readback;
+5. run workloads with live telemetry, driver-event and operating-point checks;
+6. restore stock and verify it by readback, whatever happened;
+7. after a recoverable candidate failure, require a clean stock workload
+   before any further experiment. Unverifiable recovery stops everything.
+"""
 
 import json
 import os
@@ -8,64 +20,90 @@ import tempfile
 import time
 import uuid
 from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from statistics import mean
+from statistics import median
 
-from .model import ScanError, Setting, finite_number
-from .nvoc import (
-    OFFSETS,
-    UPSTREAM,
-    Nvoc,
-    require_windows,
-    telemetry,
-    telemetry_fault,
-    utc_file,
-    utc_now,
+from .model import ScanError
+from .nvoc import UPSTREAM, curve_deltas, utc_now
+from .safety import (
+    RECOVERABLE,
+    CandidateFailure,
+    ControlFailure,
+    DriverReset,
+    Envelope,
+    Inconclusive,
+    LimitStop,
+    classify,
+    raise_for_telemetry,
 )
-from .search import champions, pareto, propose
 from .store import connect, encode
 from .watchdog import exclusive_writer
+from .workloads import WORKLOADS, evaluate, primary_rate
 
-TABLE = """CREATE TABLE IF NOT EXISTS hardware_trial (
+TABLES = """
+CREATE TABLE IF NOT EXISTS hardware_trial (
     id TEXT PRIMARY KEY,
     gpu TEXT NOT NULL,
     state TEXT NOT NULL,
     record TEXT NOT NULL
-)"""
+);
+CREATE TABLE IF NOT EXISTS hardware_campaign (id TEXT PRIMARY KEY, config TEXT);
+CREATE TABLE IF NOT EXISTS hardware_gate (
+    gpu TEXT NOT NULL,
+    created TEXT NOT NULL,
+    passed INTEGER NOT NULL,
+    record TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS hardware_event (
+    id INTEGER PRIMARY KEY,
+    at TEXT NOT NULL,
+    trial_id TEXT,
+    source TEXT NOT NULL,
+    detail TEXT NOT NULL
+);
+"""
 EVENT_FILTER = (
     "*[System[(Provider[@Name='Display'] and EventID=4101) or "
     "(Provider[@Name='nvlddmkm'] and (EventID=13 or EventID=14 or EventID=153))]]"
 )
 EXPECTED_PCI = 0x248410DE
 EXPECTED_SUBSYSTEM = 0x146B10DE
+EXPECTED_DRIVER = "617.42"
+# Operating-point tolerances. Ampere V/F bins are 15 MHz apart; the voltage
+# readback is reported on a 6.25/12.5 mV grid.
+VOLTAGE_TOLERANCE_MV = 12.5
+CLOCK_TOLERANCE_MHZ = 15
+MEMORY_TOLERANCE_MHZ = 20
+IN_TARGET_FRACTION = .8
+WARMUP_FRACTION = .25
+SAMPLE_INTERVAL_S = .5
 
 
-def driver_event_cursor():
-    exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "wevtutil.exe"
-    try:
-        result = subprocess.run(
-            [str(exe), "qe", "System", "/q:" + EVENT_FILTER, "/rd:true", "/c:1", "/f:xml", "/uni:true"],
-            capture_output=True, timeout=4, check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise ScanError("Windows driver-event query timed out") from exc
-    if result.returncode:
-        raise ScanError("Windows driver-event query failed")
-    text = result.stdout.decode("utf-16-le").strip("\ufeff \t\r\n")
-    if not text:
-        return 0
-    match = re.search(r"<EventRecordID>(\d+)</EventRecordID>", text)
-    if match is None:
-        raise ScanError("Unrecognized Windows Event Log output")
-    return int(match.group(1))
+class WindowsDriverEvents:
+    """Cursor over Windows System-log display-driver reset events."""
+
+    def cursor(self):
+        exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "wevtutil.exe"
+        try:
+            result = subprocess.run(
+                [str(exe), "qe", "System", "/q:" + EVENT_FILTER, "/rd:true", "/c:1", "/f:xml", "/uni:true"],
+                capture_output=True, timeout=6, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ControlFailure("Windows driver-event query failed") from exc
+        if result.returncode:
+            raise ControlFailure("Windows driver-event query failed")
+        text = result.stdout.decode("utf-16-le").strip("\ufeff \t\r\n")
+        if not text:
+            return 0
+        match = re.search(r"<EventRecordID>(\d+)</EventRecordID>", text)
+        if match is None:
+            raise ControlFailure("Unrecognized Windows Event Log output")
+        return int(match.group(1))
 
 
-def verify_driver_cursor(cursor):
-    if driver_event_cursor() != cursor:
-        raise ScanError("New Windows display-driver fault or reset event")
-
-
-def verify_target(info):
+def verify_target(info, driver_version=EXPECTED_DRIVER):
     arch = info.get("arch", {}).get("arch")
     ids = info.get("bus", {}).get("bus", {}).get("PciExpress", {}).get("ids", {})
     if (
@@ -73,83 +111,166 @@ def verify_target(info):
         or info.get("ram_type") != "GDDR6" or info.get("ram_maker") != "Samsung"
         or not 8_000_000 <= (info.get("physical_frame_buffer") or 0) <= 8_388_608
         or ids.get("device_id") != EXPECTED_PCI or ids.get("subsystem_id") != EXPECTED_SUBSYSTEM
-        or info.get("driver_version") != "617.42"
+        or info.get("driver_version") != driver_version
     ):
-        raise ScanError("Readback did not match the RTX 3070 FE GA104 Samsung target on driver 617.42")
+        raise ControlFailure(f"Readback did not match the RTX 3070 FE GA104 Samsung target on driver {driver_version}")
     return {key: info.get(key) for key in ("name", "codename", "bios_version", "driver_version", "bus")}
 
 
-def verify_baseline(driver):
+PROTECTION_KEYS = ("voltage_boost", "sensor_limits", "power_limits", "overvolt", "vfp_locks")
+
+
+def protection_plane(settings):
+    missing = [key for key in PROTECTION_KEYS if key not in settings]
+    if missing:
+        raise ControlFailure(f"NVAPI settings lack protection fields {missing}")
+    return {key: settings[key] for key in PROTECTION_KEYS}
+
+
+@dataclass
+class Baseline:
+    fingerprint: dict
+    protection: dict
+    curve: list
+    idle: dict
+    factory_limit_w: float
+    stock_memory_mhz: float | None = None
+    reference: dict = field(default_factory=dict)
+
+
+def verify_stock(driver, baseline=None, envelope=None):
+    """Verify zero offsets, an unmodified curve, no locks, zero voltage boost,
+    intact protection planes and valid telemetry. Returns (settings, curve,
+    sample)."""
     settings = driver.read("get-settings")
-    p0 = settings.get("pstate_deltas", {}).get("P0", {})
-    points = driver.read("get-public-vftable", "--domain", "gpc").get("points")
-    raw = driver.read("get-status")
-    if (
-        not {"Graphics", "Memory"}.issubset(p0)
-        or any(value != 0 for entry in settings.get("pstate_deltas", {}).values() for value in entry.values())
-        or any(value != 0 for value in settings.get("overvolt", []))
-        or raw.get("vfp_locks") != {}
-        or not points or any(type(p.get("delta_khz")) is not int or p["delta_khz"] != 0 for p in points)
-        or driver.read("get-public-gpc-rail-volt-boost").get("voltage_boost_percent") != 0
-    ):
-        raise ScanError("Stock clock, V/F and voltage state could not be verified")
+    deltas = settings.get("pstate_deltas", {})
+    if not isinstance(deltas, dict) or any(value != 0 for entry in deltas.values() for value in entry.values()):
+        raise ControlFailure(f"P-State offsets are not at stock: {deltas}")
+    if any(value != 0 for value in settings.get("overvolt", [])):
+        raise ControlFailure("Overvolt table is not at stock")
+    if driver.read("get-public-gpc-rail-volt-boost").get("voltage_boost_percent") != 0:
+        raise ControlFailure("Zero voltage boost could not be verified")
+    curve = driver.curve()
+    if changed := curve_deltas(curve):
+        raise ControlFailure(f"V/F curve has non-stock point offsets: {changed}")
+    if driver.lock_mv() is not None:
+        raise ControlFailure("A voltage lock is active")
     driver.verify_offsets(0, 0)
-    sample = telemetry(raw)
-    if fault := telemetry_fault(sample):
-        raise ScanError(fault)
-    return settings, sample
-
-
-def verify_live_offsets(driver, core, memory):
-    all_offsets = driver.read("get-settings").get("pstate_deltas", {})
-    p0 = all_offsets.get("P0", {})
-    if p0.get("Graphics") != core * 1000 or p0.get("Memory") != memory * 1000:
-        raise ScanError("P0 settings table did not verify both clock offsets")
-    return driver.verify_offsets(core, memory)
-
-
-def check_guard_plane(driver, baseline):
-    settings = driver.read("get-settings")
-    for key in ("voltage_boost", "sensor_limits", "power_limits", "overvolt", "vfp_locks"):
-        if key not in settings or settings[key] != baseline[key]:
-            raise ScanError(f"NVAPI safety plane changed during hardware trial: {key}")
-
-
-def validate_verdict(report, expected_duration):
+    sample = driver.status()
+    if sample.get("locks"):
+        raise ControlFailure(f"Active clock or voltage locks: {sample['locks']}")
+    plane = protection_plane(settings)
+    if baseline is not None and plane != baseline.protection:
+        raise ControlFailure("NVAPI protection plane differs from the factory baseline")
     try:
-        if (
-            report["stressor"] != "cli-stressor-cuda-rs"
-            or report["result"] != "pass" or report["duration_s"] != expected_duration
-            or report["verify_config"]["enabled"] is not True
-            or report["self_test"]["passed"] is not True
-        ):
-            raise ValueError("stressor verdict or verification gate failed")
-        results = [row for row in report["precisions"] if row["supported"] is True]
-        if not results:
-            raise ValueError("no supported precision produced a result")
-        for row in results:
-            if row["first_error"] is not None or row["validation_failures"] != 0:
-                raise ValueError("computational validation or driver runtime failure")
-            detector = row["detectors"]
-            if any(detector[key] != 0 for key in ("total_errors", "mismatches", "nonfinite")):
-                raise ValueError("CUDA error detector reported memory or computation errors")
-            if not finite_number(row["tflops"]) or row["tflops"] <= 0:
-                raise ValueError("throughput unavailable")
-        if sum(row["validations"] for row in results) == 0:
-            raise ValueError("no reference computation checks ran")
-        if sum(row["detectors"]["elements_checked"] for row in results) == 0:
-            raise ValueError("no detector coverage")
-        return {row["precision"]: row["tflops"] for row in results}
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ScanError(f"Inconclusive or failed CUDA workload: {exc}") from exc
+        raise_for_telemetry(sample, envelope, factory_limit_w=baseline.factory_limit_w if baseline else None)
+    except LimitStop:
+        # Still hot or drawing power right after a stopped load: the control
+        # state is what rollback verifies; cool_down() gates the next trial.
+        pass
+    return settings, curve, sample
+
+
+@dataclass
+class TrialSpec:
+    phase: str
+    kind: str
+    workloads: tuple
+    seconds: int
+    core_mhz: int = 0
+    memory_mhz: int = 0
+    points: dict = field(default_factory=dict)
+    lock_point: int | None = None
+    expect: dict | None = None
+    campaign: str | None = None
+    note: str | None = None
+
+    @property
+    def experimental(self):
+        return bool(self.core_mhz or self.memory_mhz or any(self.points.values()) or self.lock_point is not None)
+
+
+def parse_entry(entry, default_seconds):
+    name, _, seconds = entry.partition("@")
+    if name not in WORKLOADS and name != "idle":
+        raise ValueError(f"Unknown workload {name}")
+    seconds = int(seconds) if seconds else default_seconds
+    if not 3 <= seconds <= 3600:
+        raise ValueError("Workload segments must last 3–3600 seconds")
+    return name, seconds
+
+
+def curve_target(curve, voltage):
+    """Applied-curve frequency at a measured voltage (highest point at or below it)."""
+    eligible = [target for mv, target in curve if mv <= voltage + VOLTAGE_TOLERANCE_MV / 2]
+    return max(eligible) if eligible else None
+
+
+def operating_point(samples, expect):
+    """Summarize loaded samples after warm-up and test them against ``expect``.
+
+    Returns (summary, verdict) where verdict is None (in target), or a tuple
+    (exception class, message).
+    """
+    if not samples:
+        return {}, (CandidateFailure, "No telemetry while the workload ran")
+    loaded = samples[int(len(samples) * WARMUP_FRACTION):] or samples
+    summary = {
+        "samples": len(loaded),
+        "median_voltage_mv": median(s["voltage_mv"] for s in loaded),
+        "median_clock_mhz": median(s["clock_mhz"] for s in loaded),
+        "median_memory_mhz": median(s["memory_clock_mhz"] for s in loaded if s.get("memory_clock_mhz"))
+        if any(s.get("memory_clock_mhz") for s in loaded) else None,
+        "peak_voltage_mv": max(s["voltage_mv"] for s in loaded),
+        "pstates": sorted({str(s.get("pstate")) for s in loaded}),
+    }
+    if not expect:
+        return summary, None
+    checks = []
+    if "voltage_mv" in expect:
+        if summary["peak_voltage_mv"] > expect["voltage_mv"] + 2 * VOLTAGE_TOLERANCE_MV:
+            return summary, (ControlFailure, f"Measured {summary['peak_voltage_mv']} mV exceeds the locked "
+                                             f"{expect['voltage_mv']} mV bin; the lock was not honored")
+        checks.append(lambda s: abs(s["voltage_mv"] - expect["voltage_mv"]) <= VOLTAGE_TOLERANCE_MV)
+    if "max_voltage_mv" in expect and summary["peak_voltage_mv"] > expect["max_voltage_mv"] + VOLTAGE_TOLERANCE_MV:
+        return summary, (Inconclusive, f"Operating voltage {summary['peak_voltage_mv']} mV exceeded the "
+                                       f"profile cap {expect['max_voltage_mv']} mV")
+    if "memory_mhz" in expect:
+        checks.append(lambda s: s.get("memory_clock_mhz") is not None
+                      and abs(s["memory_clock_mhz"] - expect["memory_mhz"]) <= MEMORY_TOLERANCE_MHZ)
+    if "curve" in expect:
+        over = [s for s in loaded if (target := curve_target(expect["curve"], s["voltage_mv"])) is not None
+                and s["clock_mhz"] > target + CLOCK_TOLERANCE_MHZ]
+        if len(over) > len(loaded) * (1 - IN_TARGET_FRACTION):
+            return summary, (ControlFailure, f"{len(over)} samples ran above the applied V/F curve")
+    in_target = [s for s in loaded if all(check(s) for check in checks)]
+    summary["in_target_fraction"] = len(in_target) / len(loaded)
+    if summary["in_target_fraction"] < IN_TARGET_FRACTION:
+        return summary, (Inconclusive, f"Only {summary['in_target_fraction']:.0%} of loaded samples ran at the "
+                                       f"requested operating point {expect} (measured {summary})")
+    if "frequency_mhz" in expect:
+        clock = median(s["clock_mhz"] for s in in_target)
+        summary["in_target_clock_mhz"] = clock
+        if clock > expect["frequency_mhz"] + CLOCK_TOLERANCE_MHZ:
+            return summary, (ControlFailure, f"Effective clock {clock} MHz exceeds the requested "
+                                             f"{expect['frequency_mhz']} MHz")
+        if clock < expect["frequency_mhz"] - CLOCK_TOLERANCE_MHZ:
+            limited = [s for s in in_target if s.get("performance_decrease") not in (None, "NONE", [], {}, 0, "")]
+            if len(limited) >= len(in_target) / 2:
+                return summary, (Inconclusive, f"Clock {clock} MHz held below {expect['frequency_mhz']} MHz by "
+                                               f"a reported power/thermal limit")
+            return summary, (CandidateFailure, f"Effective clock {clock} MHz stretched below the requested "
+                                               f"{expect['frequency_mhz']} MHz at the locked voltage")
+    return summary, None
 
 
 @contextmanager
 def journal(path):
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with exclusive_writer(path), connect(path) as db:
         with db:
-            db.execute(TABLE)
+            db.executescript(TABLES)
         yield db
 
 
@@ -163,292 +284,351 @@ def write_record(db, record, state):
         )
 
 
-def restore(driver, record):
-    attempted = record.get("attempted_domains")
-    if attempted is None:
-        attempted = [record["domain"]] if record.get("offset_mhz") else []
+def log_event(db, trial_id, source, detail):
+    with db:
+        db.execute("INSERT INTO hardware_event (at, trial_id, source, detail) VALUES (?,?,?,?)",
+                   (utc_now(), trial_id, source, detail))
+
+
+def restore_all(driver):
+    """Return every knob this tool can write to stock. Each write is attempted
+    even if an earlier one fails; verification decides the result."""
     errors = []
-    for domain in reversed(attempted):
+    for action in (driver.unlock, driver.reset_curve, lambda: driver.set_offset("memory", 0),
+                   lambda: driver.set_offset("core", 0)):
         try:
-            driver.set_offset(domain, 0)
+            action()
         except ScanError as exc:
             errors.append(str(exc))
-    verify_live_offsets(driver, 0, 0)
-    if errors:
-        record["rollback_set_warnings"] = errors
-    check_guard_plane(driver, record["baseline_settings"])
+    return errors
 
 
-def workload(driver, stressor, seconds, sample_callback, initial_sample, mode, initial_cursor):
-    samples = []
-    with tempfile.TemporaryDirectory(prefix="oc-optimize-") as folder:
-        temp = Path(folder)
-        verdict = temp / "verdict.json"
-        cmd = [
-            str(stressor), "--gpu-uuid", driver.gpu[4:], "--profile", "low-vram",
-            "--precisions", "fp32", "--duration", str(seconds), "--validate-interval", "3",
-            "--verify-slab", "--json-out", str(verdict),
-        ]
-        verify_driver_cursor(initial_cursor)
-        deadline = time.monotonic() + seconds + 35
-        with (temp / "stdout.log").open("wb") as log:
-            process = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=temp)
-            try:
-                while process.poll() is None:
-                    if time.monotonic() >= deadline:
-                        raise ScanError("CUDA workload watchdog timeout")
-                    sample = telemetry(driver.read("get-status"))
-                    samples.append(sample)
-                    sample_callback(sample)
-                    if fault := telemetry_fault(sample, initial_sample["hotspot_c"] is not None, 220, 78, 93):
-                        raise ScanError(fault)
-                    verify_driver_cursor(initial_cursor)
-                    time.sleep(.5)
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                    process.wait(timeout=5)
-        verify_driver_cursor(initial_cursor)
-        if not verdict.is_file() or not samples:
-            raise ScanError(f"CUDA workload produced no verdict or telemetry (exit {process.returncode})")
-        result = json.loads(verdict.read_text(encoding="utf-8"))
-        rates = validate_verdict(result, seconds)
-        if process.returncode != 0:
-            raise ScanError(f"CUDA workload exited with status {process.returncode}")
-        return {
-            "mode": mode, "throughput_tflops": rates, "verdict": result,
-            "mean_board_w": mean(row["power_draw_w"] for row in samples),
-        }
+class NullWatchdog:
+    tripped = None
+
+    def arm(self, *_args):
+        pass
+
+    def heartbeat(self):
+        pass
+
+    def disarm(self):
+        pass
+
+    def poll(self):
+        return None
+
+    def close(self):
+        pass
 
 
-def hardware_trial(args):
-    require_windows()
-    if not args.supervised:
-        raise ValueError("Confirm physical supervision with --supervised")
-    if args.offset_mhz not in OFFSETS[args.domain] or not 20 <= args.seconds <= 120:
-        raise ValueError("Use a bounded trial offset and a 20–120 second workload")
-    driver = Nvoc(args.nvoc, args.gpu, supervised=True)
-    stressor = args.stressor.resolve(strict=True)
-    with journal(args.db) as db:
-        core = args.offset_mhz if args.domain == "core" else 0
-        memory = args.offset_mhz if args.domain == "memory" else 0
-        measure_trial(db, driver, stressor, args.seconds, core, memory, args.out)
-    print(f"HARDWARE_MEASURED result saved to {args.out.resolve()}")
+class HardwareSession:
+    """One supervised controller bound to one GPU UUID and one journal."""
 
+    def __init__(self, db, driver, stressor, *, envelope=None, events=None, watchdog=None,
+                 driver_version=EXPECTED_DRIVER, progress=print, sleep=time.sleep, stressor_prefix=()):
+        self.db = db
+        self.driver = driver
+        self.stressor = [*stressor_prefix, str(stressor)]
+        self.envelope = envelope or Envelope()
+        self.events = events or WindowsDriverEvents()
+        self.watchdog = watchdog or NullWatchdog()
+        self.driver_version = driver_version
+        self.progress = progress
+        self.sleep = sleep
+        self.baseline = None
+        self.cooldown_s = 240
 
-def measure_trial(db, driver, stressor, seconds, core, memory, out=None, campaign=None, phase=None):
-    if core not in OFFSETS["core"] or memory not in OFFSETS["memory"]:
-        raise ScanError("Invalid supervised clock settings")
-    if db.execute("SELECT 1 FROM hardware_trial WHERE state='pending'").fetchone():
-        raise ScanError("Recover the pending hardware trial before starting another")
-    fingerprint = verify_target(driver.identity())
-    baseline, initial = verify_baseline(driver)
-    if fault := telemetry_fault(initial, False, 220, 70, 85):
-        raise ScanError(f"Start the trial after cooldown: {fault}")
-    record = {
-        "id": uuid.uuid4().hex, "mode": "HARDWARE_MEASURED", "created": utc_now(),
-        "upstream_commit": UPSTREAM, "uuid": driver.gpu, "fingerprint": fingerprint,
-        "baseline_settings": baseline, "offsets_mhz": {"core": core, "memory": memory},
-        "duration_s": seconds, "stock_samples": [], "candidate_samples": [],
-        "attempted_domains": [], "campaign": campaign, "phase": phase,
-    }
-    write_record(db, record, "pending")
-    failure = None
-    try:
-        def capture(mode, sample):
-            record[mode + "_samples"].append(sample)
-            write_record(db, record, "pending")
+    # ----- baseline -------------------------------------------------------------------------
+    def pending(self):
+        return self.db.execute("SELECT 1 FROM hardware_trial WHERE state='pending' AND gpu=?",
+                               (self.driver.gpu.casefold(),)).fetchone() is not None
 
-        event_cursor = driver_event_cursor()
-        record["stock"] = workload(
-            driver, stressor, seconds, lambda s: capture("stock", s), initial, "stock", event_cursor,
+    def establish(self, reference_workloads=("cuda",), seconds=20):
+        """Identity, stock state, and a stock reference for each workload."""
+        if self.pending():
+            raise ControlFailure("Recover the pending hardware trial before starting another")
+        fingerprint = verify_target(self.driver.identity(), self.driver_version)
+        settings, curve, idle = verify_stock(self.driver, envelope=self.envelope)
+        if idle["power_limit_w"] > self.envelope.board_w:
+            raise ControlFailure("Enforced power limit exceeds the 220 W factory envelope")
+        self.baseline = Baseline(
+            fingerprint=fingerprint, protection=protection_plane(settings),
+            curve=[asdict(point) for point in curve], idle=idle, factory_limit_w=idle["power_limit_w"],
         )
-        if core or memory:
-            cooled = False
-            for _ in range(60):
-                sample = telemetry(driver.read("get-status"))
-                if sample["core_c"] is not None and sample["core_c"] <= initial["core_c"] + 3:
-                    cooled = True
-                    break
-                time.sleep(1)
-            if not cooled:
-                raise ScanError("Cooldown to the matched stock starting condition timed out")
-            check_guard_plane(driver, baseline)
-            if fault := telemetry_fault(sample, initial["hotspot_c"] is not None, 220, 70, 85):
-                raise ScanError(fault)
-            verify_live_offsets(driver, 0, 0)
-            verify_driver_cursor(event_cursor)
-            for domain, offset in record["offsets_mhz"].items():
-                if offset:
-                    record["attempted_domains"].append(domain)
-                    write_record(db, record, "pending")
-                    driver.set_offset(domain, offset)
-            record["settings_readback_khz"] = verify_live_offsets(driver, core, memory)
-            check_guard_plane(driver, baseline)
-            record["candidate"] = workload(
-                driver, stressor, seconds, lambda s: capture("candidate", s), initial, "candidate", event_cursor,
-            )
-            verify_live_offsets(driver, core, memory)
-            verify_driver_cursor(event_cursor)
-            check_guard_plane(driver, baseline)
-            stock = record["stock"]["throughput_tflops"]
-            tuned = record["candidate"]["throughput_tflops"]
-            if set(stock) != set(tuned) or any(tuned[key] < .97 * value for key, value in stock.items()):
-                raise ScanError("Throughput regression exceeded 3% against the matched stock run")
-    except BaseException as exc:
-        failure = str(exc) or type(exc).__name__
-        raise
-    finally:
-        record["fault"] = failure
+        for name in reference_workloads:
+            record = self.trial(TrialSpec("reference", "reference", (name,), seconds))
+            if record["outcome"] != "passed":
+                raise ControlFailure(f"Stock {name} reference did not pass: {record['fault']}")
+            self.baseline.reference[name] = record["results"][name]
+            summary = record["operating"].get(name, {})
+            if summary.get("median_memory_mhz") and self.baseline.stock_memory_mhz is None and name != "cuda":
+                self.baseline.stock_memory_mhz = summary["median_memory_mhz"]
+        return self.baseline
+
+    # ----- trial ----------------------------------------------------------------------------
+    def trial(self, spec):
+        if self.baseline is None:
+            raise ControlFailure("Establish the stock baseline first")
+        if self.pending():
+            raise ControlFailure("Recover the pending hardware trial before starting another")
+        if verify_target(self.driver.identity(), self.driver_version) != self.baseline.fingerprint:
+            raise ControlFailure("Hardware fingerprint changed during the session")
+        verify_stock(self.driver, self.baseline, self.envelope)
+        self.cool_down()
+        record = {
+            "id": uuid.uuid4().hex, "mode": "HARDWARE_MEASURED", "created": utc_now(),
+            "upstream_commit": UPSTREAM, "uuid": self.driver.gpu, "fingerprint": self.baseline.fingerprint,
+            "campaign": spec.campaign, "phase": spec.phase, "kind": spec.kind,
+            "knobs": {"core_mhz": spec.core_mhz, "memory_mhz": spec.memory_mhz,
+                      "points": {str(k): v for k, v in spec.points.items()}, "lock_point": spec.lock_point},
+            "expect": spec.expect, "workloads": list(spec.workloads), "duration_s": spec.seconds,
+            "attempted": [], "samples": [], "results": {}, "operating": {}, "note": spec.note,
+            "envelope": self.envelope.as_dict(), "factory_limit_w": self.baseline.factory_limit_w,
+        }
+        write_record(self.db, record, "pending")
+        cursor = self.events.cursor()
+        failure = None
         try:
-            if record["attempted_domains"]:
-                restore(driver, record)
-            else:
-                verify_live_offsets(driver, 0, 0)
-                check_guard_plane(driver, baseline)
+            budget = sum(parse_entry(entry, spec.seconds)[1] + 60 for entry in spec.workloads)
+            self.watchdog.arm(record["id"], None, time.monotonic() + 120 + budget)
+            if spec.experimental:
+                self.apply(record, spec)
+            for position, entry in enumerate(spec.workloads):
+                name, seconds = parse_entry(entry, spec.seconds)
+                self.progress(f"  {spec.phase}: {name} {seconds}s")
+                if name == "idle":
+                    self.idle(record, seconds, spec, cursor)
+                    continue
+                key = name if name not in record["results"] else f"{name}#{position}"
+                record["results"][key] = self.run_workload(record, WORKLOADS[name], spec, cursor, seconds=seconds)
+                if spec.experimental:
+                    self.verify_applied(spec)
+            if self.events.cursor() != cursor:
+                raise DriverReset("New Windows display-driver reset event")
+            record["outcome"] = "passed"
+        except BaseException as exc:
+            failure = exc
+            record["outcome"] = classify(exc)
+            record["fault"] = str(exc) or type(exc).__name__
+            if not isinstance(exc, ScanError):
+                record["fault"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            record.setdefault("fault", None)
+            self.rollback(record, spec, cursor)
+        self.watchdog.disarm()
+        if record["outcome"] in ("unstable", "driver_reset"):
+            try:
+                self.clean_baseline(record)
+            except BaseException as exc:
+                record["baseline_after_fault"] = str(exc) or type(exc).__name__
+                write_record(self.db, record, "aborted")
+                log_event(self.db, record["id"], "controller", "clean stock baseline not verified; stopping")
+                raise
+        state = {"passed": "completed", "unstable": "rejected", "driver_reset": "rejected",
+                 "inconclusive": "inconclusive", "limit": "inconclusive"}.get(record["outcome"], "aborted")
+        write_record(self.db, record, state)
+        if failure is not None and record["outcome"] not in RECOVERABLE:
+            raise failure
+        return record
+
+    def cool_down(self):
+        deadline = time.monotonic() + self.cooldown_s
+        while True:
+            sample = self.driver.status()
+            try:
+                raise_for_telemetry(sample, self.envelope, factory_limit_w=self.baseline.factory_limit_w, start=True)
+                return sample
+            except LimitStop:
+                if time.monotonic() >= deadline:
+                    raise
+                self.sleep(2)
+
+    def apply(self, record, spec):
+        curve = self.driver.curve()
+        for point, mhz in sorted(spec.points.items()):
+            if mhz:
+                record["attempted"].append(f"point:{point}")
+                write_record(self.db, record, "pending")
+                self.driver.set_point_offset(point, mhz, curve)
+        for domain, value in (("core", spec.core_mhz), ("memory", spec.memory_mhz)):
+            if value:
+                record["attempted"].append(domain)
+                write_record(self.db, record, "pending")
+                self.driver.set_offset(domain, value)
+        if spec.lock_point is not None:
+            record["attempted"].append(f"lock:{spec.lock_point}")
+            write_record(self.db, record, "pending")
+            self.driver.lock_point(spec.lock_point, curve)
+        record["readback"] = self.verify_applied(spec, initial=True)
+        write_record(self.db, record, "pending")
+
+    def verify_applied(self, spec, initial=False):
+        """Every knob must read back exactly; anything else is a control failure,
+        except a silent revert to stock after load has run, which is how a
+        recovered driver reset presents itself. Immediately after the writes
+        (``initial``) a stock readback means the write itself did not take."""
+        curve = self.driver.curve()
+        deltas = curve_deltas(curve)
+        wanted = {point: float(mhz) for point, mhz in spec.points.items() if mhz}
+        offsets = self.driver.offsets()
+        lock = self.driver.lock_mv()
+        expected_lock = None
+        if spec.lock_point is not None:
+            expected_lock = next(p.voltage_mv for p in curve if p.index == spec.lock_point)
+        if not deltas and offsets == {"core": 0, "memory": 0} and lock is None and spec.experimental:
+            if initial:
+                raise ControlFailure("NVOC acknowledged the writes but the readback is stock")
+            raise DriverReset("Candidate settings reverted to stock without a request (driver reset)")
+        if deltas != wanted:
+            raise ControlFailure(f"V/F point readback {deltas} differs from {wanted}")
+        if offsets != {"core": spec.core_mhz, "memory": spec.memory_mhz}:
+            raise ControlFailure(f"P0 offset readback {offsets} differs from the request")
+        if (lock is None) != (expected_lock is None) or (lock is not None and abs(lock - expected_lock) > .5):
+            raise ControlFailure(f"Voltage lock readback {lock} mV differs from {expected_lock} mV")
+        settings = self.driver.read("get-settings")
+        plane = protection_plane(settings)
+        for key in ("voltage_boost", "sensor_limits", "power_limits", "overvolt"):
+            if plane[key] != self.baseline.protection[key]:
+                raise ControlFailure(f"NVAPI protection plane changed during the trial: {key}")
+        return {"points": {str(k): v for k, v in deltas.items()}, "offsets": offsets, "lock_mv": lock}
+
+    def idle(self, record, seconds, spec, cursor):
+        """Load-transition gap: settings must survive and telemetry stay valid."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            sample = self.sample(cursor)
+            sample["workload"] = "idle"
+            record["samples"].append(sample)
+            raise_for_telemetry(sample, self.envelope, factory_limit_w=self.baseline.factory_limit_w)
+            self.watchdog.heartbeat()
+            self.sleep(SAMPLE_INTERVAL_S)
+        if spec.experimental:
+            self.verify_applied(spec)
+
+    def run_workload(self, record, workload, spec, cursor, persist=True, seconds=None):
+        seconds = seconds or spec.seconds
+        samples = []
+        with tempfile.TemporaryDirectory(prefix="oc-optimize-") as folder:
+            temp = Path(folder)
+            verdict_path = temp / "verdict.json"
+            command = [*self.stressor, *workload.command(self.driver.gpu, seconds, verdict_path)]
+            deadline = time.monotonic() + seconds + 45
+            started = time.monotonic()
+            with (temp / "stdout.log").open("wb") as log:
+                process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, cwd=temp,
+                                           env={**os.environ, **workload.env})
+                self.watchdog.arm(record["id"], process.pid, deadline + 30)
+                try:
+                    while process.poll() is None:
+                        if time.monotonic() >= deadline:
+                            raise CandidateFailure("Workload hung past its deadline")
+                        if trip := self.watchdog.poll():
+                            raise (LimitStop if trip["kind"] == "limit" else ControlFailure)(
+                                f"Hardware watchdog: {trip['reason']}")
+                        sample = self.sample(cursor)
+                        sample["workload"] = workload.name
+                        sample["t"] = round(time.monotonic() - started, 2)
+                        samples.append(sample)
+                        record["samples"].append(sample)
+                        if persist and len(record["samples"]) % 10 == 0:
+                            write_record(self.db, record, "pending")
+                        raise_for_telemetry(sample, self.envelope, factory_limit_w=self.baseline.factory_limit_w,
+                                            require_hotspot=self.baseline.idle.get("hotspot_c") is not None,
+                                            require_memory=bool(spec.memory_mhz))
+                        self.watchdog.heartbeat()
+                        self.sleep(SAMPLE_INTERVAL_S)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=10)
+            if self.events.cursor() != cursor:
+                raise DriverReset("New Windows display-driver reset event")
+            text = (temp / "stdout.log").read_text(encoding="utf-8", errors="replace")
+            verdict = json.loads(verdict_path.read_text(encoding="utf-8")) if verdict_path.is_file() else None
+        metrics = evaluate(workload, verdict, text, process.returncode, seconds)
+        summary, problem = operating_point(samples, spec.expect)
+        record["operating"][workload.name] = summary
+        if problem:
+            raise problem[0](problem[1])
+        metrics["samples"] = len(samples)
+        return metrics
+
+    def sample(self, cursor):
+        """Telemetry read that tells a recovered driver reset from a dead
+        control plane."""
+        try:
+            return self.driver.status()
+        except ControlFailure:
+            for _ in range(10):
+                self.sleep(1.5)
+                try:
+                    self.driver.status()
+                except ControlFailure:
+                    continue
+                if self.events.cursor() != cursor:
+                    raise DriverReset("Telemetry dropped during a display-driver reset") from None
+                break
+            raise
+
+    # ----- recovery -------------------------------------------------------------------------
+    def rollback(self, record, spec, cursor):
+        try:
+            if record["attempted"] or spec.experimental:
+                warnings = restore_all(self.driver)
+                if warnings:
+                    record["rollback_warnings"] = warnings
+            verify_stock(self.driver, self.baseline, self.envelope)
+            record["rollback_verified_at"] = utc_now()
         except BaseException as exc:
             record["rollback_fault"] = str(exc) or type(exc).__name__
-            write_record(db, record, "pending")
-            if out is not None:
-                utc_file(out, record)
-            raise ScanError("Hardware rollback is unverified. Stop workloads and run hardware-recover.") from exc
-        write_record(db, record, "rejected" if failure else "completed")
-        if out is not None:
-            utc_file(out, record)
+            record["outcome"] = "control_failure"
+            write_record(self.db, record, "pending")
+            log_event(self.db, record["id"], "controller", f"rollback unverified: {record['rollback_fault']}")
+            raise ControlFailure("Hardware rollback is unverified. Stop all workloads and run hardware-recover.") from exc
+
+    def clean_baseline(self, record):
+        """After a recoverable failure: verified stock readback plus a stock
+        workload whose throughput matches the session reference."""
+        name = next(iter(self.baseline.reference), None)
+        if name is None:
+            return
+        reference = self.baseline.reference[name]
+        stock = self.trial_stock(name)
+        ratio = primary_rate(stock) / primary_rate(reference)
+        record["baseline_after"] = {"workload": name, "ratio": ratio, "at": utc_now()}
+        if ratio < .97:
+            raise ControlFailure(f"Stock {name} throughput fell to {ratio:.1%} of the session reference after "
+                                 "a failed candidate. Stop and diagnose at stock.")
+
+    def trial_stock(self, name):
+        spec = TrialSpec("baseline-check", "reference", (name,), 20)
+        verify_stock(self.driver, self.baseline, self.envelope)
+        holder = {"id": "baseline", "samples": [], "operating": {}, "uuid": self.driver.gpu}
+        cursor = self.events.cursor()
+        try:
+            return self.run_workload(holder, WORKLOADS[name], spec, cursor, persist=False)
+        except (CandidateFailure, Inconclusive, LimitStop) as exc:
+            raise ControlFailure(f"Stock baseline failed after a candidate failure: {exc}") from exc
+
+
+def recover(db, driver, driver_version=EXPECTED_DRIVER, envelope=None):
+    """Zero every writable knob for the newest pending trial and verify stock."""
+    row = db.execute(
+        "SELECT record FROM hardware_trial WHERE state='pending' AND gpu=? ORDER BY rowid DESC LIMIT 1",
+        (driver.gpu.casefold(),),
+    ).fetchone()
+    if not row:
+        raise ScanError("No pending hardware trial for this UUID and database")
+    record = json.loads(row["record"])
+    if verify_target(driver.identity(), driver_version) != record["fingerprint"]:
+        raise ControlFailure("Hardware fingerprint differs from the pending trial")
+    warnings = restore_all(driver)
+    _, _, sample = verify_stock(driver, envelope=envelope)
+    if record.get("factory_limit_w") is not None and abs(sample["power_limit_w"] - record["factory_limit_w"]) > .5:
+        raise ControlFailure("Enforced power limit differs from the factory value recorded for the trial")
+    record["recovered_at"] = utc_now()
+    record["recovery_warnings"] = warnings
+    write_record(db, record, "recovered")
+    log_event(db, record["id"], "recover", "stock verified by readback")
     return record
-
-
-def hardware_recover(args):
-    require_windows()
-    if not args.supervised:
-        raise ValueError("Confirm physical supervision with --supervised")
-    driver = Nvoc(args.nvoc, args.gpu, supervised=True)
-    with journal(args.db) as db:
-        row = db.execute(
-            "SELECT record FROM hardware_trial WHERE state='pending' AND gpu=? ORDER BY rowid DESC LIMIT 1",
-            (driver.gpu.casefold(),),
-        ).fetchone()
-        if not row:
-            raise ScanError("No pending hardware trial for this UUID and database")
-        record = json.loads(row["record"])
-        if verify_target(driver.identity()) != record["fingerprint"]:
-            raise ScanError("Hardware fingerprint differs from the pending trial")
-        if record.get("attempted_domains") or record.get("write_attempted"):
-            restore(driver, record)
-        else:
-            verify_live_offsets(driver, 0, 0)
-            check_guard_plane(driver, record["baseline_settings"])
-        record["recovered_at"] = utc_now()
-        write_record(db, record, "recovered")
-        utc_file(args.out, record)
-    print("Stock offsets verified. The interrupted candidate was discarded.")
-
-
-def hardware_metrics(record):
-    stock = record["stock"]
-    candidate = record.get("candidate", stock)
-    samples = record["candidate_samples"] or record["stock_samples"]
-    rates = [rate / stock["throughput_tflops"][name] for name, rate in candidate["throughput_tflops"].items()]
-    core_margin = 80 - max(row["core_c"] for row in samples)
-    hotspots = [row["hotspot_c"] for row in samples if row["hotspot_c"] is not None]
-    headroom = min(core_margin, 95 - max(hotspots)) if hotspots else core_margin
-    draw = candidate["mean_board_w"]
-    if draw <= 0 or stock["mean_board_w"] <= 0:
-        raise ScanError("Valid loaded board power is required to compare energy efficiency")
-    return {
-        "performance": mean(rates),
-        "efficiency": mean(rates) * stock["mean_board_w"] / draw,
-        "stability": min(1.0, headroom / 25),
-        "minimum_headroom_c": headroom,
-        "mean_board_w": draw,
-    }
-
-
-def hardware_scan(args):
-    require_windows()
-    if not args.supervised:
-        raise ValueError("Confirm physical supervision with --supervised")
-    if not 20 <= args.seconds <= 60 or not 1 <= args.joint_trials <= 4:
-        raise ValueError("Use 20–60 seconds per screen and one to four joint trials")
-    driver = Nvoc(args.nvoc, args.gpu, supervised=True)
-    stressor = args.stressor.resolve(strict=True)
-    campaign = args.resume or uuid.uuid4().hex
-    print(f"HARDWARE_MEASURED campaign {campaign}", flush=True)
-    with journal(args.db) as db:
-        if db.execute("SELECT 1 FROM hardware_trial WHERE state='pending'").fetchone():
-            raise ScanError("Recover the pending hardware trial before starting or resuming a campaign")
-        with db:
-            db.execute("CREATE TABLE IF NOT EXISTS hardware_campaign (id TEXT PRIMARY KEY, config TEXT)")
-        fingerprint = verify_target(driver.identity())
-        settings, _ = verify_baseline(driver)
-        reduced_settings = {k: settings[k] for k in ("power_limits", "sensor_limits", "voltage_boost")}
-        config = {
-            "uuid": args.gpu.casefold(), "fingerprint": fingerprint, "seconds": args.seconds,
-            "joint_trials": args.joint_trials, "stressor": str(stressor), "settings": reduced_settings,
-        }
-        if args.resume:
-            saved = db.execute("SELECT config FROM hardware_campaign WHERE id=?", (campaign,)).fetchone()
-            if saved is None or json.loads(saved["config"]) != config:
-                raise ScanError("Resume requires the original card, settings, stressor, duration and trial budget")
-        else:
-            with db:
-                db.execute("INSERT INTO hardware_campaign VALUES (?,?)", (campaign, encode(config)))
-
-        records = [json.loads(row[0]) for row in db.execute(
-            "SELECT record FROM hardware_trial WHERE gpu=? ORDER BY rowid", (config["uuid"],)
-        )]
-        records = [record for record in records if record.get("campaign") == campaign]
-        if any(record["state"] in ("rejected", "recovered") for record in records):
-            raise ScanError("This campaign ended on a failed or interrupted trial. Diagnose at stock before starting a new one.")
-        completed = {
-            (row["phase"], row["offsets_mhz"]["core"], row["offsets_mhz"]["memory"]): row
-            for row in records if row["state"] == "completed"
-        }
-
-        def measure(phase, core, memory, duration):
-            key = (phase, core, memory)
-            if key not in completed:
-                print(f"{phase} +{core} MHz core  +{memory} MHz memory", flush=True)
-                completed[key] = measure_trial(db, driver, stressor, duration, core, memory,
-                                               campaign=campaign, phase=phase)
-            return hardware_metrics(completed[key])
-
-        measured = [(Setting(925, 0, 0), measure("reference", 0, 0, args.seconds))]
-        for core in OFFSETS["core"][1:]:
-            measured.append((Setting(925, core, 0), measure("core", core, 0, args.seconds)))
-        for memory in OFFSETS["memory"][1:]:
-            measured.append((Setting(925, 0, memory), measure("memory", 0, memory, args.seconds)))
-        pool = [Setting(925, core, memory) for core in OFFSETS["core"][1:] for memory in OFFSETS["memory"][1:]]
-        # Replay completed joint trials in SQLite order before asking the GP.
-        for (phase, core, memory), row in completed.items():
-            if phase == "joint":
-                candidate = Setting(925, core, memory)
-                pool.remove(candidate)
-                measured.append((candidate, hardware_metrics(row)))
-        tested_joint = sum(phase == "joint" for phase, _, _ in completed)
-        for _ in range(tested_joint, args.joint_trials):
-            candidate = propose(pool, measured)
-            if candidate is None:
-                break
-            pool.remove(candidate)
-            measured.append((candidate, measure("joint", candidate.core_mhz, candidate.memory_mhz, args.seconds)))
-
-        finalists = {(0, 0)}
-        for candidate, _ in champions(pareto(measured)).values():
-            finalists.add((candidate.core_mhz, candidate.memory_mhz))
-        confirmed = [
-            (Setting(925, core, memory), measure("confirm", core, memory, args.seconds * 2))
-            for core, memory in sorted(finalists)
-        ]
-        results = {
-            "mode": "HARDWARE_MEASURED", "id": campaign, "target": fingerprint, "uuid": args.gpu,
-            "validation_scope": "Supervised CUDA screening and independent longer CUDA confirmation",
-            "driver_curve": driver.read("get-public-vftable"),
-            "profiles": [
-                {"name": name, "p0_core_mhz": setting.core_mhz, "p0_memory_mhz": setting.memory_mhz, "metrics": metrics}
-                for name, (setting, metrics) in champions(pareto(confirmed)).items()
-            ],
-            "trials": list(completed.values()),
-        }
-        utc_file(args.out, results)
-    print(f"HARDWARE_MEASURED campaign saved to {args.out.resolve()}")

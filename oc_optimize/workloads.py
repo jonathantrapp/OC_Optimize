@@ -1,0 +1,137 @@
+"""Stress workloads built on the pinned upstream stressor, and their verdicts.
+
+Coverage and what each verdict can and cannot detect:
+
+* ``cuda``   CUDA GEMM/int/reduction mix with CPU-reference validation and
+             ride-on-load detectors. Throughput: TFLOPS per precision.
+* ``vram``   CUDA memory kernels (memcpy/memset/transpose/elementwise) with the
+             address-walk VRAM slab enlarged to 60 % of the verify pool and
+             1 s resident-pattern checks, while a light Vulkan render keeps a
+             graphics context active. Throughput: stressor work rate
+             (elements per compute-second), a bandwidth *proxy*.
+* ``vulkan`` Headless Vulkan render load (FurMark-style). Detects device loss
+             and engine errors and reports FPS. It has no pixel-correctness
+             check, so it cannot detect silent rendering artifacts.
+* ``mixed``  CUDA validation and the Vulkan render load concurrently.
+"""
+
+import re
+from dataclasses import dataclass, field
+from statistics import median
+
+from .model import finite_number
+from .safety import CandidateFailure, ControlFailure
+
+FPS = re.compile(r"\[VKGFX-H\]\s+[\d.]+s\s+\|\s+([\d.]+)\s+fps")
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+@dataclass(frozen=True)
+class Workload:
+    name: str
+    arguments: tuple
+    env: dict = field(default_factory=dict)
+    verdict: bool = True
+    graphics: bool = False
+    description: str = ""
+
+    def command(self, gpu, seconds, verdict_path):
+        args = ["--gpu-uuid", gpu[4:], "--duration", str(seconds), *self.arguments]
+        if self.verdict:
+            args += ["--json-out", str(verdict_path)]
+        return args
+
+
+CUDA_BASE = ("--profile", "low-vram", "--precisions", "fp32", "--validate-interval", "3", "--verify-slab")
+WORKLOADS = {
+    "cuda": Workload("cuda", CUDA_BASE, description="CUDA compute with reference validation"),
+    "vram": Workload(
+        "vram",
+        ("--profile", "low-vram", "--precisions", "fp32", "--kernel-types", "memcpy,memset,transpose,elementwise",
+         "--verify-slab", "--verify-resident-interval", "1", "--validate-interval", "3",
+         "--vulkan", "--vulkan-width", "640", "--vulkan-height", "360", "--vulkan-iters", "16",
+         "--vulkan-shells", "2", "--vulkan-particles", "0"),
+        env={"NVOC_VERIFY_SLAB_PCT": "60"}, graphics=True,
+        description="VRAM integrity: address-walk slab and resident patterns",
+    ),
+    "vulkan": Workload("vulkan", ("--vulkan-only", "--vulkan"), verdict=False, graphics=True,
+                       description="Vulkan graphics render load"),
+    "mixed": Workload("mixed", (*CUDA_BASE, "--vulkan"), graphics=True,
+                      description="CUDA validation with concurrent Vulkan rendering"),
+}
+
+
+def fps_values(text):
+    return [float(value) for value in FPS.findall(ANSI.sub("", text))]
+
+
+def validate_verdict(report, expected_duration):
+    """CUDA verdict to throughput metrics; raises CandidateFailure on errors."""
+    try:
+        if report["stressor"] != "cli-stressor-cuda-rs":
+            raise ControlFailure("Unexpected stressor verdict producer")
+        if report.get("self_test") is None or report["self_test"]["passed"] is not True:
+            raise CandidateFailure(f"CUDA detector self-test failed ({report.get('classification')})")
+        if report["verify_config"]["enabled"] is not True:
+            raise ControlFailure("CUDA verification was disabled")
+        if report["duration_s"] != expected_duration:
+            raise ControlFailure("CUDA verdict duration differs from the request")
+        results = [row for row in report["precisions"] if row["supported"] is True]
+        if not results:
+            raise CandidateFailure("No supported precision produced a result")
+        for row in results:
+            if row["first_error"] is not None or row["validation_failures"] != 0:
+                raise CandidateFailure(f"Computational validation or runtime failure: {row['first_error']}")
+            detector = row["detectors"]
+            if any(detector[key] != 0 for key in ("total_errors", "mismatches", "nonfinite")):
+                raise CandidateFailure("CUDA error detector reported memory or computation errors")
+            if not finite_number(row["tflops"]) or row["tflops"] <= 0:
+                raise CandidateFailure("Throughput unavailable")
+        if report["result"] != "pass":
+            raise CandidateFailure(f"Stressor verdict {report['result']} ({report.get('classification')})")
+        if sum(row["validations"] for row in results) == 0:
+            raise CandidateFailure("No reference computation checks ran")
+        if sum(row["detectors"]["elements_checked"] for row in results) == 0:
+            raise CandidateFailure("No detector coverage")
+        return {
+            "throughput_tflops": {row["precision"]: row["tflops"] for row in results},
+            "work_rate": {
+                row["precision"]: row.get("elements_produced", 0) / row["compute_s"]
+                for row in results if finite_number(row.get("compute_s")) and row["compute_s"] > 0
+            },
+            "coverage": report.get("coverage"),
+            "elements_checked": sum(row["detectors"]["elements_checked"] for row in results),
+        }
+    except (KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
+        raise CandidateFailure(f"Inconclusive or malformed CUDA verdict: {exc}") from exc
+
+
+def evaluate(workload, verdict, text, returncode, seconds):
+    """Return workload metrics or raise CandidateFailure/ControlFailure."""
+    metrics = {"workload": workload.name}
+    clean = ANSI.sub("", text)
+    if "[FATAL] Vulkan" in clean or "[VulkanGfx] Thread crashed" in clean:
+        raise CandidateFailure("Vulkan engine reported a device or render error")
+    if workload.verdict:
+        if verdict is None:
+            raise CandidateFailure(f"Stressor produced no verdict (exit {returncode})")
+        metrics.update(validate_verdict(verdict, seconds))
+    if workload.graphics:
+        values = fps_values(clean)
+        if not values:
+            raise CandidateFailure("Vulkan render load reported no frames")
+        metrics["fps"] = median(values)
+        metrics["fps_samples"] = len(values)
+    if returncode != 0:
+        raise CandidateFailure(f"Stressor exited with status {returncode}")
+    return metrics
+
+
+def primary_rate(metrics):
+    """A single comparable throughput number for regressions: the memory work
+    rate for VRAM workloads, TFLOPS for compute, FPS for graphics only."""
+    if metrics.get("workload") == "vram" and metrics.get("work_rate"):
+        return sum(metrics["work_rate"].values())
+    if metrics.get("throughput_tflops"):
+        return sum(metrics["throughput_tflops"].values())
+    return metrics.get("fps")

@@ -1,0 +1,182 @@
+"""Supervised integration test that unlocks experimental hardware writes.
+
+Every write in this test lowers a frequency (or locks a low voltage bin at its
+stock frequency), so nothing here runs above factory clocks. The test proves,
+on the actual card, driver and binaries, that:
+
+1. identity, stock state, protection planes and telemetry read back validly;
+2. stock CUDA, Vulkan and VRAM workloads pass and report P-states and clocks;
+3. a single V/F point offset, a voltage-point lock (verified against the
+   *measured* core voltage and clock under load), a P0 core offset and a P0
+   memory offset each apply, verify by readback and roll back to stock;
+4. the NVAPI memory delta moves the measured memory clock (unit calibration);
+5. the independent hardware watchdog rolls back by itself when the controller
+   stops sending heartbeats;
+6. ``hardware-recover`` restores stock from a deliberately pending journal.
+
+A gate is bound to the GPU UUID, driver version and the SHA-256 of both
+native executables. Experimental commands refuse to run without a matching
+passed gate.
+"""
+
+import json
+import time
+import uuid
+
+from .hardware import TrialSpec, recover, verify_stock, write_record
+from .model import ScanError
+from .native import sha256
+from .nvoc import INTERFACE, Authorization, utc_now
+from .safety import ControlFailure
+from .vf import eligible_points
+
+GATE_AUTHORIZATION = Authorization(core_min_mhz=-30, memory_min_mhz=-200, point_min_mhz=-30, max_lock_mv=900)
+GATE_MAX_AGE_DAYS = 30
+
+
+def binding(driver, stressor, driver_version):
+    return {"gpu": driver.gpu.casefold(), "driver_version": driver_version, "interface": INTERFACE,
+            "nvoc_sha256": sha256(driver.binary), "stressor_sha256": sha256(stressor)}
+
+
+def check_gate(db, driver, stressor, driver_version):
+    row = db.execute(
+        "SELECT record FROM hardware_gate WHERE gpu=? AND passed=1 ORDER BY rowid DESC LIMIT 1",
+        (driver.gpu.casefold(),),
+    ).fetchone()
+    if row is None:
+        raise ScanError("Experimental hardware writes are disabled until hardware-integration-test passes")
+    gate = json.loads(row["record"])
+    if gate["binding"] != binding(driver, stressor, driver_version):
+        raise ScanError("The passed integration test used a different driver or native binary. Run it again.")
+    age_days = (time.time() - gate["finished_epoch"]) / 86400
+    if age_days > GATE_MAX_AGE_DAYS:
+        raise ScanError(f"The integration test is {age_days:.0f} days old. Run it again.")
+    return gate
+
+
+def run_gate(session, stressor, driver_version, watchdog_factory, progress=print):
+    driver = session.driver
+    gate = {"id": uuid.uuid4().hex, "started": utc_now(), "binding": binding(driver, stressor, driver_version),
+            "steps": []}
+    passed = False
+
+    def step(name, function):
+        progress(f"[gate] {name}")
+        started = time.monotonic()
+        try:
+            detail = function()
+        except BaseException as exc:
+            gate["steps"].append({"name": name, "ok": False, "error": str(exc) or type(exc).__name__,
+                                  "seconds": round(time.monotonic() - started, 1)})
+            raise
+        gate["steps"].append({"name": name, "ok": True, "detail": detail,
+                              "seconds": round(time.monotonic() - started, 1)})
+        return detail
+
+    try:
+        baseline = step("stock baseline and references", lambda: _references(session))
+        curve = [p for p in driver.curve()]
+        points = eligible_points(curve, 650, 900)
+        if not points:
+            raise ControlFailure("No driver V/F point between 650 and 900 mV for the lock test")
+        lock_point = min(points, key=lambda p: abs(p.voltage_mv - 800))
+        offset_point = min(points, key=lambda p: abs(p.voltage_mv - 850))
+
+        step("V/F point offset round trip", lambda: _expect_pass(session.trial(TrialSpec(
+            "gate", "gate", ("idle@5",), 5, points={offset_point.index: -30}))))
+        step("voltage-point lock under load", lambda: _expect_pass(session.trial(TrialSpec(
+            "gate", "gate", ("vulkan@20",), 20, lock_point=lock_point.index,
+            expect={"voltage_mv": lock_point.voltage_mv, "frequency_mhz": lock_point.default_mhz}))))
+        step("P0 core offset round trip", lambda: _expect_pass(session.trial(TrialSpec(
+            "gate", "gate", ("idle@5",), 5, core_mhz=-30))))
+        calibration = step("memory unit calibration", lambda: _memory_units(session, baseline))
+        step("independent watchdog rollback", lambda: _watchdog(session, watchdog_factory, offset_point.index))
+        step("journal recovery", lambda: _recovery(session, offset_point.index))
+        verify_stock(driver, session.baseline, session.envelope)
+        stock_peak = max((s["voltage_mv"] for s in baseline["samples"]), default=None)
+        gate.update({
+            "memory_calibration": calibration, "stock_peak_voltage_mv": stock_peak,
+            "reference": session.baseline.reference, "stock_memory_mhz": session.baseline.stock_memory_mhz,
+            "pstates": baseline["pstates"], "factory_limit_w": session.baseline.factory_limit_w,
+        })
+        passed = True
+    finally:
+        gate["finished"] = utc_now()
+        gate["finished_epoch"] = time.time()
+        gate["passed"] = passed
+        with session.db:
+            session.db.execute("INSERT INTO hardware_gate (gpu, created, passed, record) VALUES (?,?,?,?)",
+                               (driver.gpu.casefold(), gate["finished"], int(passed), json.dumps(gate)))
+    return gate
+
+
+def _expect_pass(record):
+    if record["outcome"] != "passed":
+        raise ControlFailure(f"Gate trial ended {record['outcome']}: {record['fault']}")
+    return {"trial": record["id"], "readback": record.get("readback"), "operating": record["operating"]}
+
+
+def _references(session):
+    session.establish(reference_workloads=("cuda", "vulkan", "vram"), seconds=20)
+    rows = session.db.execute(
+        "SELECT record FROM hardware_trial WHERE gpu=? AND state='completed' ORDER BY rowid DESC LIMIT 3",
+        (session.driver.gpu.casefold(),)).fetchall()
+    records = [json.loads(row["record"]) for row in rows]
+    samples = [s for record in records for s in record["samples"] if s.get("workload") == "cuda"]
+    pstates = {name: summary.get("pstates") for record in records for name, summary in record["operating"].items()}
+    if "P0" not in " ".join(pstates.get("vram") or []):
+        raise ControlFailure(f"The VRAM workload did not run in P0 ({pstates.get('vram')}); P0 memory offsets "
+                             "would not apply to it")
+    return {"samples": samples, "pstates": pstates}
+
+
+def _memory_units(session, baseline):
+    delta = GATE_AUTHORIZATION.memory_min_mhz
+    record = session.trial(TrialSpec("gate", "memory-units", ("vram@20",), 20, memory_mhz=delta))
+    if record["outcome"] != "passed":
+        raise ControlFailure(f"Memory calibration trial ended {record['outcome']}: {record['fault']}")
+    measured = record["operating"]["vram"]["median_memory_mhz"]
+    stock = session.baseline.stock_memory_mhz
+    ratio = (measured - stock) / delta
+    if not .2 <= ratio <= 5:
+        raise ControlFailure(f"Measured memory clock moved {measured - stock:+.0f} MHz for a {delta} MHz NVAPI delta")
+    return {"nvapi_delta_mhz": delta, "stock_mhz": stock, "measured_mhz": measured, "clock_ratio": ratio,
+            "trial": record["id"]}
+
+
+def _watchdog(session, watchdog_factory, point):
+    """Apply a benign underclock, arm a fresh watchdog and stop heartbeats."""
+    driver = session.driver
+    record = {"id": uuid.uuid4().hex, "mode": "HARDWARE_MEASURED", "created": utc_now(), "uuid": driver.gpu,
+              "fingerprint": session.baseline.fingerprint, "phase": "gate", "kind": "watchdog-test",
+              "knobs": {"points": {str(point): -30}}, "attempted": [f"point:{point}"], "samples": [],
+              "factory_limit_w": session.baseline.factory_limit_w}
+    write_record(session.db, record, "pending")
+    watchdog = watchdog_factory(heartbeat_timeout_s=3.0)
+    try:
+        driver.set_point_offset(point, -30)
+        watchdog.arm(record["id"], None, time.monotonic() + 120)
+        deadline = time.monotonic() + 30
+        while (trip := watchdog.poll()) is None and time.monotonic() < deadline:
+            time.sleep(.5)
+    finally:
+        watchdog.close()
+    if not trip or not trip.get("verified"):
+        raise ControlFailure(f"Watchdog did not verify a rollback: {trip}")
+    verify_stock(driver, session.baseline, session.envelope)
+    record["watchdog"] = trip
+    write_record(session.db, record, "recovered")
+    return trip
+
+
+def _recovery(session, point):
+    driver = session.driver
+    record = {"id": uuid.uuid4().hex, "mode": "HARDWARE_MEASURED", "created": utc_now(), "uuid": driver.gpu,
+              "fingerprint": session.baseline.fingerprint, "phase": "gate", "kind": "recovery-test",
+              "knobs": {"points": {str(point): -15}}, "attempted": [f"point:{point}"], "samples": [],
+              "factory_limit_w": session.baseline.factory_limit_w}
+    write_record(session.db, record, "pending")
+    driver.set_point_offset(point, -15)
+    recovered = recover(session.db, driver, session.driver_version, session.envelope)
+    return {"trial": recovered["id"], "recovered_at": recovered["recovered_at"]}

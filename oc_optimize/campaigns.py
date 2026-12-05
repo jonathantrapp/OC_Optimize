@@ -1,0 +1,238 @@
+"""Command handlers for supervised hardware campaigns."""
+
+import json
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+from .budget import estimate
+from .gate import GATE_AUTHORIZATION, check_gate, run_gate
+from .hardware import EXPECTED_DRIVER, HardwareSession, TrialSpec, journal, recover
+from .hwwatchdog import HardwareWatchdog
+from .model import ScanError
+from .native import resolve_tools
+from .nvoc import NATIVE_MAX_LOCK_MV, Authorization, Nvoc, require_windows, utc_file, utc_now
+from .profiles import candidate_profiles, profile_authorization, validate_profile, write_profile
+from .safety import Envelope
+from .vf import VfConfig, characterize, eligible_points, interpolate, select_bins
+from .vram import VramConfig, afterburner_mapping, characterize_memory
+
+RESULTS = """CREATE TABLE IF NOT EXISTS hardware_result (
+    id INTEGER PRIMARY KEY, campaign TEXT NOT NULL, kind TEXT NOT NULL, created TEXT NOT NULL, payload TEXT NOT NULL
+)"""
+
+
+def envelope_from(args):
+    return Envelope(board_w=args.board_w, core_c=args.core_c, hotspot_c=args.hotspot_c,
+                    max_voltage_mv=args.max_voltage_mv)
+
+
+def save_result(db, campaign, kind, payload):
+    with db:
+        db.execute(RESULTS)
+        db.execute("INSERT INTO hardware_result (campaign, kind, created, payload) VALUES (?,?,?,?)",
+                   (campaign, kind, utc_now(), json.dumps(payload, allow_nan=False)))
+
+
+def latest_result(db, kind):
+    with db:
+        db.execute(RESULTS)
+    row = db.execute("SELECT payload FROM hardware_result WHERE kind=? ORDER BY id DESC LIMIT 1", (kind,)).fetchone()
+    return json.loads(row["payload"]) if row else None
+
+
+@contextmanager
+def supervised_session(args, authorization, *, gate_required=True, references=("cuda",)):
+    # ``_prefix``/``_events``/``_platform_ok`` exist only for the emulator test
+    # harness; argparse never sets them.
+    prefix, events = getattr(args, "_prefix", ()), getattr(args, "_events", None)
+    if not getattr(args, "_platform_ok", False):
+        require_windows()
+    if not args.supervised:
+        raise ValueError("Confirm physical supervision with --supervised")
+    nvoc_path, stressor_path = resolve_tools(args.nvoc, args.stressor)
+    if stressor_path is None:
+        raise ScanError("The CUDA stressor was not found")
+    driver = Nvoc(nvoc_path, args.gpu, supervised=True, authorization=authorization, prefix=prefix)
+    envelope = envelope_from(args)
+    with journal(args.db) as db:
+        gate = check_gate(db, driver, stressor_path, args.driver) if gate_required else None
+        dog = None
+        try:
+            session = HardwareSession(db, driver, stressor_path, envelope=envelope, events=events,
+                                      driver_version=args.driver, stressor_prefix=prefix,
+                                      sleep=getattr(args, "_sleep", time.sleep))
+            if not getattr(args, "_no_watchdog", False):
+                idle = driver.status()
+                dog = HardwareWatchdog(driver, args.db, envelope, idle["power_limit_w"],
+                                       require_hotspot=idle.get("hotspot_c") is not None)
+                session.watchdog = dog
+            if references:
+                session.establish(reference_workloads=references, seconds=20)
+            yield session, gate, stressor_path
+        finally:
+            if dog is not None:
+                dog.close()
+
+
+def integration_test(args):
+    def factory(**kwargs):
+        driver = session.driver
+        idle = driver.status()
+        return HardwareWatchdog(driver, args.db, session.envelope, idle["power_limit_w"], **kwargs)
+
+    with supervised_session(args, GATE_AUTHORIZATION, gate_required=False, references=()) as (session, _, stressor):
+        gate = run_gate(session, stressor, args.driver, factory)
+    utc_file(args.out, gate)
+    print(f"Integration test {'PASSED' if gate['passed'] else 'FAILED'}; evidence in {Path(args.out).resolve()}")
+
+
+def vf_scan(args):
+    probe = Authorization(point_min_mhz=args.offset_min_mhz, point_max_mhz=args.offset_max_mhz,
+                          max_lock_mv=NATIVE_MAX_LOCK_MV)
+    with supervised_session(args, probe) as (session, gate, _):
+        stock_peak = gate.get("stock_peak_voltage_mv")
+        if stock_peak is None and args.max_mv_scan is None:
+            raise ScanError("Pass --max-mv: no stock loaded voltage was recorded by the integration test")
+        # Never lock above what the card reached by itself at stock under load.
+        ceiling = min(args.max_voltage_mv, stock_peak or args.max_voltage_mv)
+        max_mv = ceiling if args.max_mv_scan is None else args.max_mv_scan
+        if max_mv > ceiling:
+            raise ScanError(f"--max-mv {max_mv} exceeds the measured stock loaded peak {stock_peak} mV")
+        config = VfConfig(
+            min_mv=args.min_mv, max_mv=max_mv, voltage_points=args.voltage_points,
+            voltages=tuple(args.voltages or ()), offset_min_mhz=args.offset_min_mhz,
+            offset_max_mhz=args.offset_max_mhz, screen_seconds=args.screen_seconds,
+            confirm_seconds=args.confirm_seconds, max_trials=args.max_trials,
+        )
+        session.driver.authorization = Authorization(
+            point_min_mhz=args.offset_min_mhz, point_max_mhz=args.offset_max_mhz, max_lock_mv=int(config.max_mv))
+        curve = session.driver.curve()
+        points = eligible_points(curve, config.min_mv, config.max_mv)
+        bins = select_bins(points, config.voltage_points, config.voltages)
+        campaign = args.resume or uuid.uuid4().hex
+        completed = replay(session.db, campaign, ("vf-screen", "vf-confirm"),
+                           lambda r: (r["phase"], r["knobs"]["lock_point"], next(iter(
+                               [int(v) for v in r["knobs"]["points"].values()] or [0]))))
+        print(f"HARDWARE_MEASURED V/F campaign {campaign}: {len(bins)} of {len(points)} driver points between "
+              f"{config.min_mv} and {config.max_mv} mV", flush=True)
+        results = characterize(session, bins, config, campaign, completed)
+        recommendations = interpolate(points, results)
+        records = campaign_records(session.db, campaign)
+        skipped = []
+        profiles = candidate_profiles(curve, results, recommendations, records, session.driver.gpu, campaign,
+                                      margin_mhz=args.margin_mhz, memory=latest_result(session.db, "vram"),
+                                      reachable_mv=(stock_peak or config.max_mv) + 25, skipped=skipped)
+        payload = {
+            "mode": "HARDWARE_MEASURED", "campaign": campaign, "created": utc_now(),
+            "config": config.__dict__ | {"voltages": list(config.voltages)},
+            "driver_curve": [p.__dict__ for p in curve], "eligible_points": len(points),
+            "bins": [r.as_dict() for r in results], "recommendations": recommendations,
+            "profiles": profiles, "skipped_caps": skipped, "stock_peak_voltage_mv": stock_peak,
+            "margin_mhz": args.margin_mhz,
+        }
+        save_result(session.db, campaign, "vf", payload)
+    for profile in profiles:
+        write_profile(profile, Path(args.out).parent / "profiles")
+    utc_file(args.out, payload)
+    print(f"V/F characterization saved to {Path(args.out).resolve()}")
+
+
+def vram_scan(args):
+    config = VramConfig(max_mhz=args.memory_max_mhz, min_mhz=args.memory_min_mhz, step_mhz=args.memory_step_mhz,
+                        screen_seconds=args.screen_seconds, soak_minutes=args.soak_minutes,
+                        regression=args.regression_pct / 100, margin_mhz=args.margin_mhz, max_trials=args.max_trials)
+    authorization = Authorization(memory_min_mhz=0, memory_max_mhz=config.max_mhz)
+    with supervised_session(args, authorization, references=("cuda", "vram")) as (session, gate, _):
+        campaign = args.resume or uuid.uuid4().hex
+        completed = replay(session.db, campaign, ("vram-screen", "vram-soak"),
+                           lambda r: (r["phase"], r["knobs"]["memory_mhz"]))
+        result = characterize_memory(session, config, campaign, gate["memory_calibration"], completed)
+        result["afterburner"] = latest_result(session.db, "memory-units")
+        save_result(session.db, campaign, "vram", result)
+    utc_file(args.out, result)
+    print(f"VRAM characterization saved to {Path(args.out).resolve()}")
+
+
+def validate(args):
+    profile = json.loads(Path(args.profile).read_text(encoding="utf-8"))
+    if profile.get("applicable_at_startup") is not False:
+        raise ScanError("Not an OC Optimize profile")
+    with supervised_session(args, profile_authorization(profile), references=("cuda",)) as (session, _, _):
+        profile, record = validate_profile(session, profile, args.seconds, args.soak_minutes)
+        save_result(session.db, profile.get("campaign") or "profile", "profile-validation",
+                    {"profile": profile, "trial": record["id"], "outcome": record["outcome"]})
+    write_profile(profile, Path(args.profile).parent)
+    print(f"Profile {profile['name']}: {record['outcome']} → tier {profile['tier']}")
+
+
+def single_trial(args):
+    knob = {"core": "core_mhz", "memory": "memory_mhz"}[args.domain]
+    low, high = (min(0, args.offset_mhz), max(0, args.offset_mhz))
+    authorization = Authorization(**({"core_min_mhz": low, "core_max_mhz": high} if args.domain == "core"
+                                     else {"memory_min_mhz": low, "memory_max_mhz": high}))
+    with supervised_session(args, authorization) as (session, _, _):
+        record = session.trial(TrialSpec("trial", "pstate", tuple(args.workloads), args.seconds,
+                                         **{knob: args.offset_mhz}))
+    utc_file(args.out, record)
+    print(f"HARDWARE_MEASURED trial {record['outcome']}: {record['fault'] or 'no fault'}")
+
+
+def _platform(args):
+    if not getattr(args, "_platform_ok", False):
+        require_windows()
+
+
+def recover_command(args):
+    _platform(args)
+    if not args.supervised:
+        raise ValueError("Confirm physical supervision with --supervised")
+    nvoc_path, _ = resolve_tools(args.nvoc, args.stressor or args.nvoc)
+    # Recovery may only write zeros; the authorization stays read-only.
+    driver = Nvoc(nvoc_path, args.gpu, supervised=True, prefix=getattr(args, "_prefix", ()))
+    with journal(args.db) as db:
+        record = recover(db, driver, args.driver)
+    utc_file(args.out, record)
+    print("Stock state verified. The interrupted candidate was discarded.")
+
+
+def memory_units(args):
+    """Read-only Afterburner unit check: the operator applies a known memory
+    offset in Afterburner, then this reads the NVAPI P0 delta it produced."""
+    _platform(args)
+    nvoc_path, _ = resolve_tools(args.nvoc, args.stressor or args.nvoc)
+    driver = Nvoc(nvoc_path, args.gpu)
+    delta = driver.offsets()["memory"]
+    ratio = afterburner_mapping(delta, args.afterburner_offset)
+    payload = {"at": utc_now(), "afterburner_offset_mhz": args.afterburner_offset, "nvapi_p0_delta_mhz": delta,
+               "nvapi_per_afterburner": ratio}
+    with journal(args.db) as db:
+        save_result(db, "units", "memory-units", payload)
+    print(json.dumps(payload, indent=2))
+    print("Now reset the Afterburner offset to 0 and close Afterburner before any OC Optimize trial.")
+
+
+def replay(db, campaign, phases, key):
+    completed = {}
+    for record in campaign_records(db, campaign):
+        if record["phase"] in phases and record["state"] in ("completed", "rejected", "inconclusive"):
+            completed[key(record)] = record
+    return completed
+
+
+def campaign_records(db, campaign):
+    return [json.loads(row["record"]) for row in db.execute(
+        "SELECT record FROM hardware_trial ORDER BY rowid") if json.loads(row["record"]).get("campaign") == campaign]
+
+
+def estimate_command(args):
+    result = estimate(voltage_points=args.voltage_points, offset_min_mhz=args.offset_min_mhz,
+                      offset_max_mhz=args.offset_max_mhz, screen_seconds=args.screen_seconds,
+                      confirm_seconds=args.confirm_seconds, memory_max_mhz=args.memory_max_mhz,
+                      soak_minutes=args.soak_minutes)
+    print(json.dumps(result, indent=2))
+
+
+__all__ = ["EXPECTED_DRIVER", "estimate_command", "integration_test", "memory_units", "recover_command",
+           "single_trial", "validate", "vf_scan", "vram_scan"]

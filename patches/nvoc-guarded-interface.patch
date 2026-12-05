@@ -1,22 +1,153 @@
 diff --git a/auto-optimizer/src/main.rs b/auto-optimizer/src/main.rs
-index 2a82074..d1bfd6e 100644
+index 2a82074..e4e704d 100644
 --- a/auto-optimizer/src/main.rs
 +++ b/auto-optimizer/src/main.rs
-@@ -112,6 +112,9 @@ fn main_result() -> Result<i32, Box<dyn std::error::Error>> {
+@@ -112,6 +112,15 @@ fn main_result() -> Result<i32, Box<dyn std::error::Error>> {
      init_scan_cli_color(matches.get_flag("no_color"));
  
      let (command_name, _) = matches.subcommand().expect("subcommand required");
-+    if matches!(command_name, "autoscan-vfp" | "autoscan-vfp-legacy" | "optimize") {
-+        return Err("Unbounded upstream autoscan is disabled in OC Optimize. Use oc_optimize simulate.".into());
++    if matches!(
++        command_name,
++        "autoscan-vfp" | "autoscan-vfp-legacy" | "optimize"
++    ) {
++        return Err(
++            "Unbounded upstream autoscan is disabled in OC Optimize. Use oc_optimize simulate."
++                .into(),
++        );
 +    }
      let requirements = command_requirements(command_name).expect("known subcommand");
  
      if requirements.target == TargetRequirement::None {
 diff --git a/cli/src/lib.rs b/cli/src/lib.rs
-index 4d99109..1033416 100644
+index 4d99109..f766e09 100644
 --- a/cli/src/lib.rs
 +++ b/cli/src/lib.rs
-@@ -3092,7 +3092,18 @@ fn execute_backend(
+@@ -65,6 +65,124 @@ use std::collections::{BTreeMap, BTreeSet};
+ use std::error::Error as StdError;
+ use std::fmt;
+ 
++/// Interface marker the OC Optimize supervisor requires before it runs this
++/// executable. Version 3 adds guarded V/F point control.
++pub const OC_OPTIMIZE_INTERFACE: &str =
++    "oc-optimize-nvoc/3 4c05f97576511f59c519953c9205bf9959ffb96b";
++
++/// Absolute ceiling for a guarded voltage-point lock. Voltage boost stays at
++/// its factory value, so the driver's own reliability clamp still applies
++/// below this bound.
++pub const OC_OPTIMIZE_MAX_LOCK_UV: u32 = 1_100_000;
++/// Outer frequency bounds (MHz) enforced by the guarded interface. The
++/// supervisor authorizes a narrower range per campaign. Point offsets may go
++/// deeper below stock than above it: flattening the curve above an undervolt
++/// cap lowers high-voltage points by several hundred MHz.
++pub const OC_OPTIMIZE_CORE_MHZ: (i32, i32) = (-300, 250);
++pub const OC_OPTIMIZE_MEMORY_MHZ: (i32, i32) = (-1000, 1500);
++pub const OC_OPTIMIZE_POINT_MHZ: (i32, i32) = (-600, 250);
++
++const OC_OPTIMIZE_READERS: &[&str] = &[
++    "get-info",
++    "get-uuid",
++    "get-status",
++    "get-settings",
++    "get-public-vftable",
++    "get-pstate-global-freq-offset",
++    "get-public-gpc-rail-volt-boost",
++    "get-lock-status",
++    "get-boost-locks",
++];
++
++fn oc_optimize_bounded(raw: &str, (low, high): (i32, i32)) -> bool {
++    // Plain decimal integers only: no unit suffixes, no '+' prefix.
++    let digits = raw.strip_prefix('-').unwrap_or(raw);
++    !digits.is_empty()
++        && digits.len() <= 5
++        && digits.bytes().all(|byte| byte.is_ascii_digit())
++        && raw
++            .parse::<i32>()
++            .is_ok_and(|value| (low..=high).contains(&value))
++}
++
++fn oc_optimize_point(raw: &str) -> bool {
++    !raw.is_empty()
++        && raw.len() <= 3
++        && raw.bytes().all(|byte| byte.is_ascii_digit())
++        && raw.parse::<usize>().is_ok_and(|point| point <= 255)
++}
++
++/// Allowlist for `OC_OPTIMIZE_GUARDED` invocations. Every call must use the
++/// exact `--nvapi --gpu GPU-… --output json --no-color COMMAND …` prefix.
++/// Read commands are allowed in both guarded modes; writes need `supervised`
++/// and an exact argument shape within the outer bounds above. Kernel, power,
++/// thermal, voltage-boost, firmware, fan and persistence commands are never
++/// reachable here.
++pub fn oc_optimize_guard(args: &[String], supervised: bool) -> Result<(), &'static str> {
++    let prefix = ["--nvapi", "--gpu"];
++    if args.len() < 7
++        || args[..2] != prefix
++        || !args[2].starts_with("GPU-")
++        || args[3..6] != ["--output", "json", "--no-color"]
++    {
++        return Err("unexpected invocation prefix");
++    }
++    let command = args[6].as_str();
++    let rest: Vec<&str> = args[7..].iter().map(String::as_str).collect();
++    if OC_OPTIMIZE_READERS.contains(&command) {
++        return if rest.iter().any(|arg| arg.contains("csv")) {
++            Err("file output is not allowed")
++        } else {
++            Ok(())
++        };
++    }
++    if !supervised {
++        return Err("writes need supervised mode");
++    }
++    let allowed = match (command, rest.as_slice()) {
++        ("set-pstate-global-freq-offset", ["--domain", "core", "--pstate", "P0", value]) => {
++            oc_optimize_bounded(value, OC_OPTIMIZE_CORE_MHZ)
++        }
++        ("set-pstate-global-freq-offset", ["--domain", "memory", "--pstate", "P0", value]) => {
++            oc_optimize_bounded(value, OC_OPTIMIZE_MEMORY_MHZ)
++        }
++        ("set-public-vftable-point-offset", [point, delta]) => {
++            oc_optimize_point(point) && oc_optimize_bounded(delta, OC_OPTIMIZE_POINT_MHZ)
++        }
++        ("set-gpc-volt-lock", [point]) => oc_optimize_point(point),
++        ("reset-public-vftable-offset", []) | ("reset-public-vftable-gpc-lock", []) => true,
++        _ => false,
++    };
++    if allowed {
++        Ok(())
++    } else {
++        Err("command or value is outside the guarded envelope")
++    }
++}
++
++/// Execution-time check for guarded point writes: the index must belong to
++/// the graphics V/F segment, and a lock target must lie inside the voltage
++/// ceiling. No-op outside guarded mode.
++fn oc_optimize_check_point(target: &GpuTarget<'_>, point: usize, lock: bool) -> CliResult<()> {
++    if std::env::var_os("OC_OPTIMIZE_GUARDED").is_none() {
++        return Ok(());
++    }
++    let points = query_domain_vf_points_indexed(target, ClockDomain::Graphics, false)?;
++    match points.iter().find(|(index, _)| *index == point) {
++        Some((_, entry))
++            if !lock || (entry.voltage.0 > 0 && entry.voltage.0 <= OC_OPTIMIZE_MAX_LOCK_UV) =>
++        {
++            Ok(())
++        }
++        Some(_) => Err(CliError::new(
++            "guarded voltage lock exceeds the OC Optimize ceiling",
++        )),
++        None => Err(CliError::new(
++            "guarded V/F point is not in the graphics segment",
++        )),
++    }
++}
++
+ #[derive(Debug)]
+ pub enum CliError {
+     Message(String),
+@@ -3092,7 +3210,17 @@ fn execute_backend(
      command: Command,
      adapter: BackendAdapter,
  ) -> CliResult<Execution> {
@@ -24,10 +155,9 @@ index 4d99109..1033416 100644
 +    // Stock NVOC selectors accept only an ordinal or numeric GPU ID. The
 +    // guarded supervisor binds by NVML UUID each invocation so device order
 +    // changes cannot redirect an NVAPI write or rollback.
-+    let guarded_uuid = invocation
-+        .gpu_specs
-+        .first()
-+        .filter(|spec| std::env::var_os("OC_OPTIMIZE_GUARDED").is_some() && spec.starts_with("GPU-"));
++    let guarded_uuid = invocation.gpu_specs.first().filter(|spec| {
++        std::env::var_os("OC_OPTIMIZE_GUARDED").is_some() && spec.starts_with("GPU-")
++    });
 +    let discovery = if guarded_uuid.is_some() {
 +        BackendSet::Both
 +    } else {
@@ -36,7 +166,7 @@ index 4d99109..1033416 100644
      let inventory = discover_targets(discovery)?;
      let all_targets = inventory.targets();
  
-@@ -3106,8 +3117,22 @@ fn execute_backend(
+@@ -3106,8 +3234,22 @@ fn execute_backend(
          );
      }
  
@@ -61,7 +191,7 @@ index 4d99109..1033416 100644
      let filtered = selected
          .into_iter()
          .filter(|target| target_supports(*target, command, adapter))
-@@ -3860,6 +3885,9 @@ fn execute_target(
+@@ -3860,6 +4002,9 @@ fn execute_target(
              if let Ok(nvml) = target.nvml()
                  && let Some(map) = value.as_object_mut()
              {
@@ -71,7 +201,7 @@ index 4d99109..1033416 100644
                  let (_current, max) = nvoc_core::nvml::query_nvml_pcie_link_gen(nvml, target.id.0);
                  if let Some(max) = max {
                      map.insert("max_pcie_link_gen".to_string(), json!(max));
-@@ -3896,6 +3924,12 @@ fn execute_target(
+@@ -3896,6 +4041,12 @@ fn execute_target(
              Ok(value)
          }
          Command::GetUuid => {
@@ -84,8 +214,176 @@ index 4d99109..1033416 100644
              let info = run(target, QueryGpuInfo)?.output;
              Ok(Value::String(info.uuid.unwrap_or_default()))
          }
+@@ -7341,6 +7492,16 @@ fn execute_target(
+         Command::SetFreqLock => set_locked_clocks(target, adapter, invocation),
+         Command::SetGpcVoltLock => {
+             let voltage_target = parse_nvapi_locked_voltage_target(&invocation.positionals[0])?;
++            if std::env::var_os("OC_OPTIMIZE_GUARDED").is_some() {
++                match voltage_target {
++                    nvoc_core::NvapiLockedVoltageTarget::Point(point) => {
++                        oc_optimize_check_point(target, point, true)?
++                    }
++                    nvoc_core::NvapiLockedVoltageTarget::Voltage(_) => {
++                        return Err(CliError::new("guarded voltage locks must name a V/F point"));
++                    }
++                }
++            }
+             run(
+                 target,
+                 SetGpcVoltLock {
+@@ -7504,6 +7665,7 @@ fn execute_target(
+ 
+             let point = parse_usize(&invocation.positionals[0], "point")?;
+             let mhz = parse_i32_unit(&invocation.positionals[1], "mhz", "mhz")?;
++            oc_optimize_check_point(target, point, false)?;
+             run(
+                 target,
+                 SetPublicVftablePointOffset {
+@@ -12781,3 +12943,142 @@ mod tests {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod oc_optimize_guard_tests {
++    use super::{OC_OPTIMIZE_INTERFACE, oc_optimize_guard};
++
++    const GPU: &str = "GPU-12345678-abcd-1234-abcd-1234567890ab";
++
++    fn call(rest: &[&str]) -> Vec<String> {
++        ["--nvapi", "--gpu", GPU, "--output", "json", "--no-color"]
++            .iter()
++            .chain(rest)
++            .map(|arg| (*arg).to_owned())
++            .collect()
++    }
++
++    #[test]
++    fn interface_marker_names_pinned_commit() {
++        assert!(OC_OPTIMIZE_INTERFACE.ends_with("4c05f97576511f59c519953c9205bf9959ffb96b"));
++        assert!(OC_OPTIMIZE_INTERFACE.starts_with("oc-optimize-nvoc/3 "));
++    }
++
++    #[test]
++    fn reads_are_allowed_in_both_modes() {
++        for command in ["get-status", "get-settings", "get-lock-status", "get-uuid"] {
++            assert!(oc_optimize_guard(&call(&[command]), false).is_ok());
++            assert!(oc_optimize_guard(&call(&[command]), true).is_ok());
++        }
++        assert!(
++            oc_optimize_guard(&call(&["get-public-vftable", "--domain", "gpc"]), false).is_ok()
++        );
++        assert!(
++            oc_optimize_guard(
++                &call(&["get-public-vftable", "--output-csv", "x.csv"]),
++                false
++            )
++            .is_err()
++        );
++    }
++
++    #[test]
++    fn writes_need_supervision_and_exact_shape() {
++        let write = call(&["set-public-vftable-point-offset", "60", "-30"]);
++        assert!(oc_optimize_guard(&write, false).is_err());
++        assert!(oc_optimize_guard(&write, true).is_ok());
++        assert!(
++            oc_optimize_guard(
++                &call(&["set-public-vftable-point-offset", "60", "30MHz"]),
++                true
++            )
++            .is_err()
++        );
++        assert!(
++            oc_optimize_guard(
++                &call(&["set-public-vftable-point-offset", "60", "+30"]),
++                true
++            )
++            .is_err()
++        );
++        assert!(
++            oc_optimize_guard(
++                &call(&["set-public-vftable-point-offset", "60", "251"]),
++                true
++            )
++            .is_err()
++        );
++        // Curve flattening for undervolting needs deep negative point offsets (underclocks).
++        let deep = call(&["set-public-vftable-point-offset", "60", "-600"]);
++        assert!(oc_optimize_guard(&deep, true).is_ok());
++        let too_deep = call(&["set-public-vftable-point-offset", "60", "-601"]);
++        assert!(oc_optimize_guard(&too_deep, true).is_err());
++        assert!(
++            oc_optimize_guard(
++                &call(&["set-public-vftable-point-offset", "256", "0"]),
++                true
++            )
++            .is_err()
++        );
++        assert!(oc_optimize_guard(&call(&["set-gpc-volt-lock", "60"]), true).is_ok());
++        assert!(oc_optimize_guard(&call(&["set-gpc-volt-lock", "900mV"]), true).is_err());
++        assert!(
++            oc_optimize_guard(&call(&["set-gpc-volt-lock", "60", "--feedback"]), true).is_err()
++        );
++        assert!(oc_optimize_guard(&call(&["reset-public-vftable-gpc-lock"]), true).is_ok());
++        assert!(oc_optimize_guard(&call(&["reset-public-vftable-offset"]), true).is_ok());
++    }
++
++    #[test]
++    fn pstate_offsets_have_outer_bounds() {
++        let offset = |domain, value| {
++            call(&[
++                "set-pstate-global-freq-offset",
++                "--domain",
++                domain,
++                "--pstate",
++                "P0",
++                value,
++            ])
++        };
++        assert!(oc_optimize_guard(&offset("core", "-300"), true).is_ok());
++        assert!(oc_optimize_guard(&offset("core", "250"), true).is_ok());
++        assert!(oc_optimize_guard(&offset("core", "251"), true).is_err());
++        assert!(oc_optimize_guard(&offset("memory", "1500"), true).is_ok());
++        assert!(oc_optimize_guard(&offset("memory", "1501"), true).is_err());
++        assert!(oc_optimize_guard(&offset("memory", "-1001"), true).is_err());
++        assert!(oc_optimize_guard(&offset("processor", "0"), true).is_err());
++        let p2 = call(&[
++            "set-pstate-global-freq-offset",
++            "--domain",
++            "core",
++            "--pstate",
++            "P2",
++            "0",
++        ]);
++        assert!(oc_optimize_guard(&p2, true).is_err());
++    }
++
++    #[test]
++    fn protection_planes_are_never_writable() {
++        for rest in [
++            &["set-public-gpc-rail-volt-boost", "100"][..],
++            &["set-public-tgp-percent", "109"],
++            &["set-temp-limit", "90"],
++            &["set-volt-rail-limit", "1"],
++            &["restart-display-driver"],
++            &["set-freq-lock", "1500", "2100"],
++            &["set-public-vftable-range-offset", "0", "80", "30"],
++            &[
++                "set-public-vftable-point-offset",
++                "--import-csv",
++                "curve.csv",
++            ],
++        ] {
++            assert!(oc_optimize_guard(&call(rest), true).is_err(), "{rest:?}");
++        }
++        let mut wrong_backend = call(&["get-status"]);
++        wrong_backend[0] = "--nvml".to_owned();
++        assert!(oc_optimize_guard(&wrong_backend, true).is_err());
++    }
++}
 diff --git a/cli/src/main.rs b/cli/src/main.rs
-index 498a8b5..3a9b849 100644
+index 498a8b5..f1f204c 100644
 --- a/cli/src/main.rs
 +++ b/cli/src/main.rs
 @@ -17,8 +17,13 @@ fn main() {
@@ -96,7 +394,7 @@ index 498a8b5..3a9b849 100644
 -    let invocation = match nvoc_cli::parse_args(args) {
 +    let args: Vec<String> = std::env::args().skip(1).collect();
 +    if args == ["--oc-optimize-interface"] {
-+        println!("oc-optimize-nvoc/2 4c05f97576511f59c519953c9205bf9959ffb96b");
++        println!("{}", nvoc_cli::OC_OPTIMIZE_INTERFACE);
 +        return;
 +    }
 +    let guarded = std::env::var_os("OC_OPTIMIZE_GUARDED").is_some();
@@ -104,7 +402,7 @@ index 498a8b5..3a9b849 100644
          Ok(invocation) => invocation,
          Err(err) if err.print_clap() => {
              exit(err.exit_code());
-@@ -35,16 +40,53 @@ fn cli_main() {
+@@ -35,16 +40,32 @@ fn cli_main() {
  
      nvoc_cli_common::color::init(invocation.no_color);
  
@@ -119,38 +417,17 @@ index 498a8b5..3a9b849 100644
 -        for line in &ghelper.lines {
 -            eprintln!("{line}");
 +    if guarded {
-+        use nvoc_cli::Command;
-+        let read_only = matches!(
-+            invocation.command,
-+            Some(
-+                Command::GetInfo
-+                    | Command::GetUuid
-+                    | Command::GetStatus
-+                    | Command::GetSettings
-+                    | Command::GetPublicVftable
-+                    | Command::GetPstateGlobalFreqOffset
-+                    | Command::GetPublicGpcRailVoltBoost
-+            )
-+        );
-+        // Only the exact on-demand P0 clock operation used by the supervisor.
-+        // Bounds here are intentionally independent of the Python caller.
-+        let offset_trial = args.len() == 12
-+            && args[0] == "--nvapi"
-+            && args[1] == "--gpu"
-+            && args[2].starts_with("GPU-")
-+            && args[3..8] == ["--output", "json", "--no-color", "set-pstate-global-freq-offset", "--domain"]
-+            && args[9..11] == ["--pstate", "P0"]
-+            && match args[8].as_str() {
-+                "core" => matches!(args[11].parse::<u32>(), Ok(0 | 15 | 30)),
-+                "memory" => matches!(args[11].parse::<u32>(), Ok(0 | 100 | 200)),
-+                _ => false,
++        // Command shape and outer bounds are checked independently of the
++        // Python supervisor, before any backend is discovered.
++        let supervised = std::env::var("OC_OPTIMIZE_GUARDED").as_deref() == Ok("supervised");
++        if let Err(reason) = nvoc_cli::oc_optimize_guard(&args, supervised).and_then(|()| {
++            if invocation.gpu_specs.len() == 1 && invocation.gpu_specs[0].starts_with("GPU-") {
++                Ok(())
++            } else {
++                Err("exactly one GPU UUID selector is required")
 +            }
-+            && std::env::var("OC_OPTIMIZE_GUARDED").as_deref() == Ok("supervised");
-+        if invocation.gpu_specs.len() != 1
-+            || !invocation.gpu_specs[0].starts_with("GPU-")
-+            || (!read_only && !offset_trial)
-+        {
-+            eprintln!("OC Optimize guarded mode rejected this command.");
++        }) {
++            eprintln!("OC Optimize guarded mode rejected this command: {reason}.");
 +            exit(2);
 +        }
 +    } else {

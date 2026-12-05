@@ -1,0 +1,148 @@
+"""Test-only emulation of the patched nvoc-cli v3 interface (JSON envelopes).
+
+Mirrors the guarded argument shapes so the Python adapter is exercised with
+the exact invocations it sends to the real executable.
+"""
+
+import json
+import os
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import gpu  # noqa: E402
+
+INTERFACE = "oc-optimize-nvoc/3 4c05f97576511f59c519953c9205bf9959ffb96b"
+READERS = {"get-info", "get-uuid", "get-status", "get-settings", "get-public-vftable",
+           "get-pstate-global-freq-offset", "get-public-gpc-rail-volt-boost", "get-lock-status", "get-boost-locks"}
+WRITERS = {"set-pstate-global-freq-offset", "set-public-vftable-point-offset", "reset-public-vftable-offset",
+           "set-gpc-volt-lock", "reset-public-vftable-gpc-lock"}
+
+
+def fail(message, code=2):
+    print(message, file=sys.stderr)
+    sys.exit(code)
+
+
+def envelope(command, output):
+    print(json.dumps({"function": command, "ok": True, "backend": "nvapi",
+                      "results": [{"ok": True, "backend": "nvapi", "output": output}]}))
+
+
+def locks(state):
+    if state["lock"] is None:
+        return {}
+    mv = gpu.point(state, state["lock"])[1]
+    return {"Voltage": {"limit": "Voltage", "mode": "ManualVoltage", "lock_value": {"Voltage": int(mv * 1000)},
+                        "select_pstate": None, "clock": "Graphics"}}
+
+
+def status(state):
+    faults = state["faults"]
+    mv, freq, memory, pstate = gpu.operating(state)
+    load = gpu.loaded(state)
+    core_c = 66.0 if load else 41.0
+    draw = (40 + 160 * (mv / 1000) ** 2 * freq / 1900) if load else 24.0
+    if gpu.fault(state, "overheat") and load:
+        core_c = 85.0
+    forced = faults.get("voltage_mv") or (faults.get("load_voltage_mv") if load else None)
+    voltage = None if gpu.fault(state, "missing_voltage") else int((forced or mv) * 1000)
+    clocks = {"Graphics": int(freq * 1000), "Memory": int(memory * 1000)}
+    return {
+        "pstate": pstate, "clocks": dict(clocks),
+        "effective_clocks": None if gpu.fault(state, "missing_clock") else dict(clocks),
+        "voltage": voltage, "sensors": [[{"channel_type": 0, "target": "Gpu"}, core_c],
+                                        [{"channel_type": 1, "target": "Gpu"}, core_c + 12]],
+        "power_draw_w": round(min(draw, 219.0), 2),
+        "power_limit_w": faults.get("load_power_limit_w", state["power_limit_w"]) if load else state["power_limit_w"],
+        "performance_decrease": "NONE", "vfp_locks": locks(state),
+    }
+
+
+def settings(state):
+    full = {name: {"limit": name, "mode": "None", "lock_value": None, "select_pstate": None, "clock": "Graphics"}
+            for name in ("Gpu", "GpuLowerbound", "Memory", "MemoryLowerbound", "PstateUpper", "PstateLower")}
+    full["Voltage"] = locks(state).get("Voltage") or {"limit": "Voltage", "mode": "None", "lock_value": None,
+                                                      "select_pstate": None, "clock": "Graphics"}
+    return {
+        "pstate_deltas": {"P0": {"Graphics": state["offsets"]["core"] * 1000, "Memory": state["offsets"]["memory"] * 1000}},
+        "overvolt": [], "voltage_boost": state["boost"], "sensor_limits": [{"limit_c": 83}],
+        "power_limits": [{"percent": 100}], "vfp_locks": full,
+    }
+
+
+def main(args):
+    if args == ["--oc-optimize-interface"]:
+        print(INTERFACE)
+        return
+    guarded = os.environ.get("OC_OPTIMIZE_GUARDED")
+    if (guarded is None or len(args) < 7 or args[:2] != ["--nvapi", "--gpu"] or not args[2].startswith("GPU-")
+            or args[3:6] != ["--output", "json", "--no-color"]):
+        fail("OC Optimize guarded mode rejected this command: unexpected invocation prefix.")
+    command, rest = args[6], args[7:]
+    if command in WRITERS and guarded != "supervised":
+        fail("OC Optimize guarded mode rejected this command: writes need supervised mode.")
+    if command not in READERS | WRITERS:
+        fail("OC Optimize guarded mode rejected this command: command or value is outside the guarded envelope.")
+    path = os.environ["FAKE_GPU_STATE"]
+    if gpu.read(path)["faults"].get("hang_command") == command:
+        time.sleep(30)  # outside the state lock, like a wedged NVAPI call
+    with gpu.State(path) as state:
+        state["calls"] += 1
+        faults = state["faults"]
+        if faults.get("fail_command") == command:
+            fail(f"Error: NVAPI error in {command}", 1)
+        if args[2].lower() != state["uuid"].lower():
+            fail("Error: guarded GPU UUID has no unique NVML match", 1)
+        if command == "get-uuid":
+            envelope(command, state["uuid"])
+        elif command == "get-info":
+            envelope(command, {
+                "name": "NVIDIA GeForce RTX 3070", "codename": "GA104", "bios_version": "94.04.25.00.6F",
+                "driver_version": state["driver"], "arch": {"arch": {"GA100": "GA104"}}, "ram_type": "GDDR6",
+                "ram_maker": "Samsung", "physical_frame_buffer": 8388608,
+                "bus": {"bus": {"PciExpress": {"ids": {"device_id": 0x248410DE, "subsystem_id": 0x146B10DE}}}},
+            })
+        elif command == "get-status":
+            envelope(command, status(state))
+        elif command == "get-settings":
+            envelope(command, settings(state))
+        elif command == "get-public-gpc-rail-volt-boost":
+            envelope(command, {"voltage_boost_percent": state["boost"]})
+        elif command == "get-public-vftable":
+            envelope(command, {"domain": "gpc", "points": [
+                {"domain": "gpc", "index": i, "voltage_uv": int(mv * 1000), "frequency_khz": int((f + state["points"].get(str(i), 0)) * 1000),
+                 "default_frequency_khz": int(f * 1000), "delta_khz": int(state["points"].get(str(i), 0) * 1000)}
+                for i, mv, f in state["curve"]]})
+        elif command == "get-pstate-global-freq-offset":
+            domain = rest[1]
+            envelope(command, {"pstate": "P0", "offset_khz": state["offsets"][domain] * 1000})
+        elif command == "set-pstate-global-freq-offset":
+            domain, value = rest[1], int(rest[4])
+            if not faults.get("ignore_writes"):
+                state["offsets"][domain] = value
+            envelope(command, {"applied": True, "offset_mhz": value})
+        elif command == "set-public-vftable-point-offset":
+            point, delta = int(rest[0]), int(rest[1])
+            if not faults.get("ignore_writes"):
+                if delta:
+                    state["points"][str(point)] = delta
+                else:
+                    state["points"].pop(str(point), None)
+            envelope(command, {"applied": True, "point": point, "delta_mhz": delta})
+        elif command == "reset-public-vftable-offset":
+            if not faults.get("stuck_curve"):
+                state["points"] = {}
+            envelope(command, {"applied": True, "domain": "all"})
+        elif command == "set-gpc-volt-lock":
+            state["lock"] = int(rest[0])
+            envelope(command, {"applied": True, "target": rest[0]})
+        elif command == "reset-public-vftable-gpc-lock":
+            state["lock"] = None
+            envelope(command, {"applied": True})
+        else:
+            envelope(command, {})
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -1,70 +1,148 @@
-# Supervised Windows validation
+# Supervised Windows hardware validation
 
-The first session validates the hardware identity, the NVOC readback contract, stock driver stability and rollback. Use Windows 11 x64 and Python 3.11 or newer. This workflow is scoped to the RTX 3070 Founders Edition, Samsung GDDR6 and driver 617.42. Save work, disable automatic profile application in any tuning software, reset the card to its defaults and close other tuning utilities before testing. Keep the display and terminal under direct supervision.
+This is the procedure for the first physical runs. The code is tested against a GPU emulator and with fault injection. No physical GPU has been tested with this version. Each stage below has a pass criterion. **Stop at the first stage that does not meet it** and keep the evidence: the SQLite database, the JSON outputs and the Windows event logs.
 
-## Build the native tools
+Scope: Windows 11 x64, RTX 3070 Founders Edition (PCI `0x248410DE`, subsystem `0x146B10DE`), Samsung GDDR6, driver 617.42. Pass `--driver` to name another driver version on purpose. Commands refuse another GPU model.
 
-Install Git, Rust with the Windows MSVC target, the Visual Studio C++ Build Tools and the Windows SDK. The CUDA stressor uses the CUDA 12.9 API surface. Install the NVIDIA CUDA 12.9 runtime/toolkit components required by the upstream Windows stressor, including NVRTC if requested by its loader. CUDA setup and DLLs still need validation on the target machine. [NVOC stressor build instructions](https://github.com/Skyworks-Neo/nvoc/tree/v0.3.1-alpha.1/cli-stressor-cuda-rs)
+## 0. Prepare the machine
 
-From PowerShell in the OC_Optimize checkout, build the pinned source in a sibling directory.
+1. Save your work. Close MSI Afterburner, EVGA Precision, G-Helper, the NVIDIA App's performance overlay tuning and any other tuning tool, and disable their "apply at startup" options. Reset the card to defaults in each tool before closing it. Reboot.
+2. Don't change TDR registry settings. OC Optimize never touches them.
+3. Ensure good airflow and note the ambient temperature. Stay at the machine for every supervised command. Ctrl+C is always safe: the controller rolls back, and if it can't, the watchdog process does.
+4. Get the GPU UUID: `nvidia-smi -L` gives `GPU-xxxxxxxx-…`. In PowerShell: `$gpu = 'GPU-…'`.
+5. Keep all evidence in one database: `$db = 'local\windows.sqlite3'`.
 
-```powershell
-$project = (Get-Location).Path
-git clone -c core.autocrlf=false --branch v0.3.1-alpha.1 --recurse-submodules https://github.com/Skyworks-Neo/nvoc.git ..\nvoc-guarded
-Set-Location ..\nvoc-guarded
-git rev-parse HEAD
-git apply --check (Join-Path $project 'patches\nvoc-guarded-interface.patch')
-git apply (Join-Path $project 'patches\nvoc-guarded-interface.patch')
-cargo +1.95.0 build --locked --release -p nvoc-cli -p cli-stressor-cuda-rs
-$nvoc = (Resolve-Path '.\target\release\nvoc-cli.exe').Path
-$cuda = (Resolve-Path '.\target\release\cli-stressor-cuda-rs.exe').Path
-& $nvoc --oc-optimize-interface
-Set-Location $project
-```
-
-The commit must be `4c05f97576511f59c519953c9205bf9959ffb96b`. The executable interface marker is `oc-optimize-nvoc/2` followed by that commit. Use the exact binaries you built from the reviewed checkout. The patch disables the upstream auto-optimizer entry points that use the unbounded scanner. OC Optimize calls the patched CLI directly for reads and bounded P0 writes.
-
-## Capture and validate stock behavior
-
-Read the card UUID with `nvidia-smi -L`, copy the full `GPU-…` identifier, and keep all evidence in a local directory.
+## 1. Install and self-check (read-only)
 
 ```powershell
-$gpu = 'GPU-<replace-with-your-exact-uuid>'
-python -m oc_optimize hardware-check --nvoc $nvoc --gpu $gpu --samples 10 --out local/baseline-readback.json
-python -m oc_optimize --db local/windows.sqlite3 hardware-trial --supervised --nvoc $nvoc --stressor $cuda --gpu $gpu --seconds 30 --offset-mhz 0 --out local/stock-cuda.json
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Version <release-tag>
+oc-optimize.cmd doctor --json local\doctor.json
 ```
 
-Inspect the baseline JSON for the expected UUID, driver, Samsung memory, enforced power at or below 220 W, zero voltage boost, default offsets and populated GPC V/F table. The curve includes all points exposed by the public NVAPI interface. Missing driver segments and unavailable hotspot readings remain visible in the evidence. A missing required read, failed CUDA detector self-test, CUDA workload error or new Windows display-driver event ends the validation.
+**Pass:** `doctor` reports `interface_ok: true` (`oc-optimize-nvoc/3 4c05f975…`) and `manifest_ok: true`, and the stressor responds. If you build locally instead (`scripts\build-native.ps1`), the same checks apply to `dist\oc-optimize-native`.
 
-Before any automatic clock trial, run GTA V Enhanced at stock in the same reproducible settings long enough to cover the previously observed reset window. Monitor board draw, core and hotspot temperatures under the same limits. Record the outcome and check Windows Reliability Monitor for a recent `LiveKernelEvent 141` and the System event log for display-driver resets. A stock reset must be investigated before tuning. Repeat Steel Nomad DX12 at stock with the same warmed run protocol, and run a separate 30-minute or longer heat-soaked VRAM integrity test with a verified memory tester. Record ambient temperature, case/fan setup, API, benchmark version, driver, board draw, core/hotspot peaks and errors. Earlier short memory passes and the older benchmark runs are historical context.
+## 2. Stock behaviour outside OC Optimize
 
-## Try independent offsets under supervision
+Run the workloads that matter to you at stock, such as Steel Nomad DX12 (warmed, three runs), the game that previously reset, and 30+ minutes of play. Afterwards:
 
-Proceed after stock validation for this machine. Stay at the machine during each trial. Use an elevated PowerShell window if the NVAPI clock write needs it. The trial writes one P0 domain, reads back both domains, runs the same CUDA workload against a matched stock control, then verifies rollback. Clock values are NVAPI clock-domain MHz. Afterburner display values may use different units.
+- Check Reliability Monitor for `LiveKernelEvent 141/117` and the System log for `nvlddmkm` events 13/14/153.
+- Optional: export the 3DMark results as XML and run `oc-optimize.cmd --db $db import-3dmark result.xml --configuration stock`.
+
+**Pass:** no reset at stock. If the card resets at stock, diagnose that first. No tuning result is meaningful until it's fixed.
+
+## 3. Read-only hardware snapshot
 
 ```powershell
-python -m oc_optimize --db local/windows.sqlite3 hardware-trial --supervised --nvoc $nvoc --stressor $cuda --gpu $gpu --domain core --offset-mhz 15 --seconds 30 --out local/core15.json
-python -m oc_optimize --db local/windows.sqlite3 hardware-trial --supervised --nvoc $nvoc --stressor $cuda --gpu $gpu --domain memory --offset-mhz 100 --seconds 30 --out local/memory100.json
+oc-optimize.cmd hardware-check --gpu $gpu --samples 10 --out local\stock-readback.json
 ```
 
-The bounded campaign is available after these independent smoke tests. It runs core-only and memory-only candidates before joint proposals, then repeats chosen candidates at double duration with matched stock controls. Start with one joint candidate. The campaign stops on the first adverse hardware trial and leaves individual records in SQLite. Its exported profiles are candidates for independent testing, with no application mechanism.
+**Pass:** the JSON shows your UUID, driver, GA104 and Samsung memory. It also shows a power limit of 220 W, voltage boost 0 %, zero P-State deltas, no curve deltas, no locks, a populated GPC V/F table, and both a voltage and an effective graphics clock in every sample.
+
+## 4. Integration test (unlocks experimental writes)
 
 ```powershell
-python -m oc_optimize --db local/windows.sqlite3 hardware-scan --supervised --nvoc $nvoc --stressor $cuda --gpu $gpu --seconds 30 --joint-trials 1 --out local/campaign.json
+oc-optimize.cmd --db $db hardware-integration-test --supervised --gpu $gpu --out local\gate.json
 ```
 
-The hardware trial starts below 70 °C core and 85 °C hotspot when exposed. It stops at 78 °C core, 93 °C hotspot, a power sample over 220 W, a new display driver fault, failed knob readback, failed CUDA verification or a throughput regression greater than 3% against the matched stock workload. NVML board cap checks are sampled and software-based. The physical factory policy remains the hardware enforcement layer. Short transients, unlogged resets and workload-specific errors may escape sampling.
+About 5–10 minutes. It runs these steps in order and stops at the first failure:
 
-## Recovery and final validation
+| Step | What happens | Writes |
+|---|---|---|
+| stock baseline and references | stock CUDA, Vulkan and VRAM workloads; the VRAM workload must run in **P0**; records the stock loaded peak voltage | none |
+| V/F point offset round trip | −30 MHz on one point near 850 mV, idle, read back, roll back | −30 MHz point |
+| voltage-point lock under load | locks the driver point nearest 800 mV under Vulkan load; the measured voltage and clock must match the table | lock ≤ 900 mV |
+| P0 core offset round trip | −30 MHz core P0 offset, read back, roll back | −30 MHz core |
+| memory unit calibration | −200 MHz NVAPI memory delta under the VRAM workload; measures the effective memory clock change | −200 MHz memory |
+| independent watchdog rollback | a fresh watchdog process is armed and heartbeats stop; it must restore stock on its own | −30 MHz point |
+| journal recovery | a pending journal entry is recovered with `recover()` | −15 MHz point |
 
-1. On artifacts, a driver reset or a guard failure, stop the workload and check whether stock offsets were verified. If the application was forcibly terminated, wait for any bounded CUDA stressor process to exit before recovery.
-2. If rollback is unverified, use the same database and UUID to recover the durable P0 write journal. Recovery verifies identity and zeros the attempted offsets before checking both domains and the guard settings.
+All gate writes lower clocks or voltage relative to stock.
 
-   ```powershell
-   python -m oc_optimize --db local/windows.sqlite3 hardware-recover --supervised --nvoc $nvoc --gpu $gpu --out local/recovery.json
-   ```
+**Pass:** `Integration test PASSED`. Record `memory_calibration.clock_ratio` (effective memory MHz per NVAPI MHz) and `stock_peak_voltage_mv` from `local\gate.json`. The pass is bound to the GPU UUID, the driver version and the SHA-256 of both native binaries, and expires after 30 days.
 
-3. If readback is still unavailable, exit other tuning tools, restore their defaults and reboot if necessary. Keep startup tuning disabled. Capture a new stock readback before continuing. Never modify Windows TDR settings or intentionally provoke a system crash.
-4. Verify retained candidate settings independently under repeatable warmed Steel Nomad DX12 runs, varying graphics workloads and a long memory integrity test. Re-test the game that previously reset at the same settings. Compare like-for-like runs, score dispersion, per-workload power and temperatures. Mark results as provisional if any scenario is missing.
+Things that can legitimately fail here, and what each means:
+- *VRAM workload not in P0*: P0 memory offsets wouldn't apply to it. Report it: the light Vulkan load inside the VRAM workload isn't holding P0 on your system.
+- *Lock not honoured / clock above the request*: the NVAPI lock path doesn't behave as assumed on this driver. Don't run `hardware-vf-scan`.
+- *Watchdog didn't verify rollback*: don't continue. Run `hardware-recover` (section 9).
 
-The hardware campaign covers a deliberately narrow offset grid and the NVOC CUDA mixed workload. It does not put real voltage bins under forced load or claim statistical stability. Hitting a tested ceiling never authorizes settings above that ceiling.
+## 5. Optional: Afterburner memory units (read-only)
+
+To compare with Afterburner values, set a known memory offset (for example +500) in Afterburner. Don't run any load. Then run:
+
+```powershell
+oc-optimize.cmd --db $db hardware-memory-units --gpu $gpu --afterburner-offset 500
+```
+
+The command reads the NVAPI P0 delta that Afterburner produced and saves the ratio. Reset Afterburner to 0 and close it before continuing. OC Optimize always works in NVAPI P0 delta MHz. The gate's `clock_ratio` gives the effective clock change per NVAPI MHz.
+
+## 6. Plan the budget
+
+```powershell
+oc-optimize.cmd estimate --voltage-points 4 --offset-max-mhz 60 --memory-max-mhz 0
+```
+
+## 7. First V/F characterization: narrow, then wider
+
+Start with 4 bins and a +60 MHz ceiling:
+
+```powershell
+oc-optimize.cmd --db $db hardware-vf-scan --supervised --gpu $gpu --voltage-points 4 --offset-min-mhz -60 --offset-max-mhz 60 --out local\vf-1.json
+```
+
+- Bins are real driver points between `--min-mv` (default 700) and the **measured stock loaded peak**. Locks above that peak are refused.
+- Each probe locks one point (`set-gpc-volt-lock`), applies a single-point offset and runs the screen workload. The trial passes only if the measured voltage and effective clock reach the locked point and its target (≥ 80 % of loaded samples). Otherwise it's *inconclusive* and the bin ends `unreachable`.
+- Bracketing on a 15 MHz grid: passes expand toward the ceiling, the first failure triggers bisection, and the next bin starts from the neighbour's result. The best pass is re-run as an extended confirmation (CUDA + mixed, 120 s). If confirmation fails, the candidate steps down by 15 MHz.
+- After an unstable result or a recovered driver reset, the controller verifies stock readback and then requires a stock CUDA run within 3 % of the session reference before it continues. If that check fails, the campaign stops.
+- To resume after an interruption, use `--resume <campaign>`. Completed trials are replayed, not re-run.
+
+**Pass:** completes with `bins[*].coverage` of `bracketed` or `passed to authorized maximum`, all trials `completed`, `rejected` or `inconclusive` (none `pending` or `aborted`), and profiles in `local\profiles\`. If a bin is `passed to authorized maximum`, widen `--offset-max-mhz` in steps (for example 90, then 150). A pass at a ceiling never authorizes anything above it.
+
+## 8. VRAM characterization: explicit authorization
+
+```powershell
+oc-optimize.cmd --db $db hardware-vram-scan --supervised --gpu $gpu --memory-max-mhz 600 --out local\vram-1.json
+```
+
+- Values are NVAPI P0 memory delta MHz, and only `[0, --memory-max-mhz]` is ever written.
+- Every probe runs the VRAM integrity workload: memcpy/memset/transpose/elementwise kernels with slab verification and resident re-checks, plus a light Vulkan load to hold P0. The measured memory clock must match the stock clock plus the calibrated change.
+- Integrity errors are *unstable*. A work rate more than 1.5 % below the best lower offset is a *throughput regression* (error-correction replay) and is treated as a failure.
+- The screened stable offset, minus a 50 MHz margin, is then heat-soaked: 20 minutes of VRAM work plus 2 minutes mixed. If that fails, the offset steps down by the margin.
+
+**Pass:** `heat_soaked_mhz` is set. Raise `--memory-max-mhz` only after reviewing the probe table.
+
+## 9. Recovery (whenever told to, or after a crash)
+
+```powershell
+oc-optimize.cmd --db $db hardware-recover --supervised --gpu $gpu
+```
+
+Recovery zeroes every writable knob (lock, curve, memory and core offsets), then verifies stock readback, valid telemetry and the factory power limit. Use it after any `ControlFailure: Hardware rollback is unverified`, after killing the app, or after a system crash. If recovery itself fails, close all tools and reboot, then run `hardware-check` and confirm stock before doing anything else.
+
+## 10. Validate a profile for daily-use candidacy
+
+Pick a profile from `local\profiles\` (`cap-<mV>mV.json`, roles performance/efficiency/balanced) and run:
+
+```powershell
+oc-optimize.cmd --db $db hardware-validate-profile --supervised --gpu $gpu --profile local\profiles\cap-900mV.json
+```
+
+This applies the whole curve without a lock and runs CUDA, Vulkan and mixed workloads (180 s each), six load transitions (mixed 10 s, idle 5 s), VRAM if the profile has a memory offset, and a 20-minute mixed heat soak. Throughout, the voltage must stay at or below the cap and the clock must never exceed the curve. On a pass, the profile becomes `daily-candidate`.
+
+Then validate it in your own workloads. Apply the `.nvoc.csv` manually with stock NVOC, or enter the values in your tool of choice, and re-run section 2 at the profile. Import the 3DMark results with `--configuration cap-900mV`. OC Optimize never applies profiles at startup.
+
+## 11. Reports
+
+```powershell
+oc-optimize.cmd --db $db hardware-report --out local\report
+oc-optimize.cmd --db $db dashboard
+```
+
+The report contains `characterization.md`, `vf-curve.csv`/`.svg` (stock against confirmed bins and profile curves), `vram-probes.csv`, `trials.csv`, `events.csv` (watchdog and recovery) and `hardware-summary.json`.
+
+## Stop conditions (built in)
+
+- Core ≥ 78 °C, hotspot ≥ 93 °C, or board draw > 220 W ends the trial as *inconclusive*, with rollback.
+- Missing or implausible voltage or effective clock, voltage above the 1,100 mV ceiling, a power limit different from the factory value, any change to the protection plane, a readback mismatch, or a write that reads back as stock all stop the campaign.
+- A new Windows display-driver event, or a silent revert to stock after load, is a *driver reset*. The campaign continues only after a clean stock baseline.
+- A workload hung past its deadline is killed and counted as *unstable*, with rollback and a clean baseline.
+- If the controller stops heartbeating or dies, the watchdog process rolls back on its own. A watchdog trip for a thermal or power limit ends the trial as *inconclusive*. A trip for invalid telemetry or an unverified rollback stops the campaign.
