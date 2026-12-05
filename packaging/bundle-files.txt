@@ -1,6 +1,7 @@
 LICENSE
 NOTICE
 README.md
+START_HERE.md
 docs/windows-validation.md
 docs/architecture.md
 docs/upstream-audit.md

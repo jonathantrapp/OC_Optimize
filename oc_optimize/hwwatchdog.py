@@ -129,6 +129,18 @@ class WatchdogCore:
             # Latch first: from here on every experimental write is refused.
             arbiter.latch(f"{kind}: {reason}", armed.get("trial"), source="watchdog")
         _terminate(armed.get("pid"))
+        if getattr(self.driver, "supervised", True) is False:
+            # Stock diagnostics can terminate load and latch, but neither
+            # controller nor watchdog is authorized to issue a native write.
+            from .hardware import verify_stock
+            try:
+                verify_stock(self.driver, envelope=self.envelope)
+                verified, detail = True, "read-only stock verification"
+            except Exception as exc:
+                verified, detail = False, str(exc)
+            self.armed = None
+            return {"kind": kind if verified else "control", "reason": reason, "verified": verified,
+                    "detail": detail, "trial": armed.get("trial")}
         notes = []
         if arbiter is None:
             verified, detail = rollback_and_verify(self.driver)
@@ -158,7 +170,7 @@ def _driver(spec):
         from .selftest import SelfTestDriver
 
         return SelfTestDriver(spec["gpu"], lock_dir=spec["lock_dir"], start_offset=30)
-    driver = Nvoc(spec["binary"], spec["gpu"], supervised=True, authorization=spec["authorization"],
+    driver = Nvoc(spec["binary"], spec["gpu"], supervised=spec["supervised"], authorization=spec["authorization"],
                   prefix=spec["prefix"])
     driver.arbiter = GpuArbiter(spec["gpu"], spec["lock_dir"])
     return driver
@@ -174,6 +186,7 @@ def _report(pipe, db_path, result):
 
 def _serve(pipe, spec, db_path, envelope, factory_limit_w, interval_s, heartbeat_timeout_s, require_hotspot):
     driver = _driver(spec)
+    driver.arbiter.database = os.path.abspath(db_path)
     core = WatchdogCore(driver, Envelope(**envelope), factory_limit_w, heartbeat_timeout_s, require_hotspot)
     tripped = None
     pipe.send(("ready", os.getpid()))
@@ -218,6 +231,7 @@ class HardwareWatchdog:
         context = get_context("spawn")
         self.pipe, child = context.Pipe()
         spec = {"binary": str(driver.binary), "gpu": driver.gpu, "authorization": driver.authorization,
+                "supervised": getattr(driver, "supervised", True),
                 "prefix": driver.prefix, "lock_dir": str(driver.arbiter.folder),
                 "selftest": getattr(driver, "selftest", False)}
         # Not a daemon: it must outlive a controller that is killed.

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .budget import estimate
 from .gate import GATE_AUTHORIZATION, check_gate, run_gate
-from .hardware import EXPECTED_DRIVER, HardwareSession, TrialSpec, final_rollback, journal, recover
+from .hardware import EXPECTED_DRIVER, HardwareSession, TrialSpec, final_rollback, journal, recover, verify_stock
 from .hwwatchdog import HardwareWatchdog
 from .model import ScanError
 from .native import resolve_tools
@@ -93,18 +93,19 @@ def register_campaign(db, campaign, config, resume):
 
 
 @contextmanager
-def supervised_session(args, authorization, *, gate_required=True, references=("cuda",)):
+def supervised_session(args, authorization, *, gate_required=True, references=("cuda",), stock_only=False):
     # ``_prefix``/``_events``/``_platform_ok`` exist only for the emulator test
     # harness; argparse never sets them.
     prefix, events = getattr(args, "_prefix", ()), getattr(args, "_events", None)
     if not getattr(args, "_platform_ok", False):
         require_windows()
-    if not args.supervised:
+    if not stock_only and not args.supervised:
         raise ValueError("Confirm physical supervision with --supervised")
     nvoc_path, stressor_path = resolve_tools(args.nvoc, args.stressor)
     if stressor_path is None:
         raise ScanError("The CUDA stressor was not found")
-    driver = Nvoc(nvoc_path, args.gpu, supervised=True, authorization=authorization, prefix=prefix)
+    driver = Nvoc(nvoc_path, args.gpu, supervised=not stock_only, authorization=authorization, prefix=prefix)
+    driver.arbiter.database = str(Path(args.db).resolve())
     envelope = envelope_from(args)
     # One controller per GPU across every database, held for the whole command.
     with driver.arbiter.session(), journal(args.db) as db:
@@ -119,17 +120,53 @@ def supervised_session(args, authorization, *, gate_required=True, references=("
             if not getattr(args, "_no_watchdog", False):
                 idle = driver.status()
                 dog = HardwareWatchdog(driver, args.db, envelope, idle["power_limit_w"],
-                                       require_hotspot=idle.get("hotspot_c") is not None)
+                                       require_hotspot=True)
                 session.watchdog = dog
             if references:
                 session.establish(reference_workloads=references, seconds=20)
             yield session, gate, stressor_path
         finally:
-            if dog is not None:
-                dog.close()
-            problem = final_rollback(db, driver, envelope)
-        if problem:
-            raise ControlFailure(f"{problem}. Emergency stop latched: run hardware-recover.")
+            try:
+                if dog is not None:
+                    dog.close()
+            finally:
+                if stock_only:
+                    verify_stock(driver, session.baseline, envelope)
+                    problem = None
+                else:
+                    problem = final_rollback(db, driver, envelope)
+                if problem:
+                    import sys
+                    original = sys.exc_info()[1]
+                    raise ControlFailure(f"{problem}. Earlier failure: {original}. "
+                                         "Emergency stop latched: run hardware-recover.") from original
+
+
+def stock_test(args):
+    if not 10 <= args.seconds <= 300 or not 1 <= len(args.workloads) <= 4:
+        raise ValueError("Use 1–4 stock workloads of 10–300 seconds each")
+    evidence = {"started": utc_now(), "passed": False, "database": str(Path(args.db).resolve()),
+                "gpu": args.gpu, "workloads": list(args.workloads), "trials": []}
+    try:
+        with supervised_session(args, Authorization(), gate_required=False, references=(), stock_only=True) as (session, _, _):
+            session.establish(reference_workloads=())
+            if session.baseline.factory_limit_w != 220 or session.baseline.idle.get("hotspot_c") is None:
+                raise ControlFailure("Stock testing requires the 220 W factory limit and hotspot telemetry")
+            for name in args.workloads:
+                trial = session.trial(TrialSpec("reference", "reference", (name,), args.seconds))
+                evidence["trials"].append(trial)
+                if trial["outcome"] != "passed":
+                    raise ControlFailure(f"Stock {name} failed: {trial['fault']}")
+                if name == "vram" and not trial["operating"][name].get("p0_memory_mhz"):
+                    raise ControlFailure("Stock VRAM reference lacks loaded P0 memory clock evidence")
+        evidence["passed"] = True
+    except BaseException as exc:
+        evidence["fault"] = str(exc) or type(exc).__name__
+        raise
+    finally:
+        evidence["finished"] = utc_now()
+        utc_file(args.out, evidence)
+    print(f"Stock references passed. Evidence in {Path(args.out).resolve()}")
 
 
 def integration_test(args):
@@ -139,8 +176,7 @@ def integration_test(args):
         return HardwareWatchdog(driver, args.db, session.envelope, idle["power_limit_w"], **kwargs)
 
     with supervised_session(args, GATE_AUTHORIZATION, gate_required=False, references=()) as (session, _, stressor):
-        gate = run_gate(session, stressor, args.driver, factory)
-    utc_file(args.out, gate)
+        gate = run_gate(session, stressor, args.driver, factory, out=args.out)
     print(f"Integration test {'PASSED' if gate['passed'] else 'FAILED'}; evidence in {Path(args.out).resolve()}")
 
 
@@ -276,6 +312,7 @@ def recover_command(args):
     nvoc_path, _ = resolve_tools(args.nvoc, args.stressor or args.nvoc)
     # Recovery may only write zeros; the authorization stays read-only.
     driver = Nvoc(nvoc_path, args.gpu, supervised=True, prefix=getattr(args, "_prefix", ()))
+    driver.arbiter.database = str(Path(args.db).resolve())
     with driver.arbiter.session(), journal(args.db) as db:
         record = recover(db, driver, args.driver)
     utc_file(args.out, record)

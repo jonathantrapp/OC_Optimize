@@ -47,6 +47,11 @@ def trial_summary(record, state=None):
         "median_clock_mhz": _median([s["clock_mhz"] for s in loaded if isinstance(s.get("clock_mhz"), int | float)]),
         "sample_count": len(samples),
         "fault": record.get("rollback_fault") or record.get("fault"),
+        "original_fault": record.get("fault"), "pre_rollback_outcome": record.get("pre_rollback_outcome"),
+        "rollback_fault": record.get("rollback_fault"), "rollback_warnings": record.get("rollback_warnings"),
+        "attempted": record.get("attempted"), "readback": record.get("readback"),
+        "native_failure": record.get("native_failure"),
+        "rollback_verified_at": record.get("rollback_verified_at"), "recovered_at": record.get("recovered_at"),
         "rollback_verified": bool(record.get("rollback_verified_at")),
         "baseline_after": record.get("baseline_after"),
     }
