@@ -57,7 +57,7 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install --upgrade "pyinstaller==6.16.0"
-          pyinstaller --noconfirm --clean --onedir --name oc-optimize `
+          pyinstaller --noconfirm --clean --onedir --name oc-optimize --paths . `
             --distpath dist/bundle --workpath "$env:RUNNER_TEMP/pyinstaller" `
             --add-data "oc_optimize/static;oc_optimize/static" packaging/oc_optimize_entry.py
           Copy-Item packaging/oc-optimize.cmd dist/bundle/
@@ -68,6 +68,12 @@ jobs:
           $app = 'dist/bundle/oc-optimize.cmd'
           & $app --db "$env:RUNNER_TEMP/smoke.sqlite3" simulate --quiet --joint-trials 4
           if ($LASTEXITCODE) { throw 'Frozen simulator failed' }
+          & $app --db "$env:RUNNER_TEMP/smoke.sqlite3" hardware-report --out "$env:RUNNER_TEMP/hw"
+          if ($LASTEXITCODE) { throw 'Frozen hardware report failed' }
+          & $app benchmark --quick --seeds 1 --out "$env:RUNNER_TEMP/bench"
+          if ($LASTEXITCODE) { throw 'Frozen benchmark failed' }
+          & $app estimate --voltage-points 4
+          if ($LASTEXITCODE) { throw 'Frozen estimate failed' }
           & $app doctor --json "$env:RUNNER_TEMP/doctor.json"
           $doctor = Get-Content "$env:RUNNER_TEMP/doctor.json" -Raw | ConvertFrom-Json
           if (-not $doctor.native.interface_ok) { throw 'Bundled nvoc-cli interface was not verified' }
