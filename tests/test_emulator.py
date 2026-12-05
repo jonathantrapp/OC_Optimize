@@ -11,6 +11,7 @@ import os
 import sqlite3
 import time
 import unittest
+from contextlib import closing
 from argparse import Namespace
 from unittest.mock import patch
 
@@ -197,7 +198,7 @@ class WatchdogProcessTests(EmulatorCase):
             time.sleep(.1)
         self.assertTrue(dog.poll()["verified"])
         self.assertIn("heartbeat", dog.poll()["reason"])
-        with sqlite3.connect(self.emu.db) as db:
+        with closing(sqlite3.connect(self.emu.db)) as db:
             events = db.execute("SELECT source, detail FROM hardware_event").fetchall()
         self.assertTrue(any(source == "watchdog" and "heartbeat" in detail for source, detail in events))
 
