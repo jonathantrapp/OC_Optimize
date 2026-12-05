@@ -18,7 +18,18 @@ def main():
     parser.add_argument("--vulkan-only", action="store_true")
     parser.add_argument("--vulkan", action="store_true")
     parser.add_argument("--kernel-types")
+    parser.add_argument("--kernel-mixture", default="")
+    parser.add_argument("--profile")
     args, _ = parser.parse_known_args()
+    # Native rule: a mixture (the low-vram profile's is gemm/memcpy/memset unless
+    # --kernel-mixture overrides it) may only name kernels in --kernel-types.
+    mixture = args.kernel_mixture or ("gemm:0.4,memcpy:0.2,memset:0.4" if args.profile == "low-vram" else "")
+    enabled = (args.kernel_types or "gemm,memcpy,memset").split(",")
+    for kind in (item.split(":")[0] for item in mixture.split(",") if item.strip() and not args.vulkan_only):
+        if kind not in enabled:
+            print(f"Invalid kernel mixture argument: kernel type {kind} is not included in --kernel-types",
+                  file=sys.stderr)
+            sys.exit(2)
     path = os.environ["FAKE_GPU_STATE"]
     scale = float(os.environ.get("FAKE_TIME_SCALE", ".05"))
     kind = "vulkan" if args.vulkan_only else "vram" if args.kernel_types else "mixed" if args.vulkan else "cuda"
