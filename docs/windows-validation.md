@@ -22,7 +22,7 @@ $cuda = (Resolve-Path '.\target\release\cli-stressor-cuda-rs.exe').Path
 Set-Location $project
 ```
 
-The commit must be `4c05f97576511f59c519953c9205bf9959ffb96b`. The executable interface marker is `oc-optimize-nvoc/1` followed by that commit. Use the exact binaries you built from the reviewed checkout. The patch disables the upstream auto-optimizer entry points that use the unbounded scanner. OC Optimize calls the patched CLI directly for reads and bounded P0 writes.
+The commit must be `4c05f97576511f59c519953c9205bf9959ffb96b`. The executable interface marker is `oc-optimize-nvoc/2` followed by that commit. Use the exact binaries you built from the reviewed checkout. The patch disables the upstream auto-optimizer entry points that use the unbounded scanner. OC Optimize calls the patched CLI directly for reads and bounded P0 writes.
 
 ## Capture and validate stock behavior
 
@@ -36,11 +36,11 @@ python -m oc_optimize --db local/windows.sqlite3 hardware-trial --supervised --n
 
 Inspect the baseline JSON for the expected UUID, driver, Samsung memory, enforced power at or below 220 W, zero voltage boost, default offsets and populated GPC V/F table. The curve includes all points exposed by the public NVAPI interface. Missing driver segments and unavailable hotspot readings remain visible in the evidence. A missing required read, failed CUDA detector self-test, CUDA workload error or new Windows display-driver event ends the validation.
 
-Before any automatic clock trial, run GTA V Enhanced at stock in the same reproducible settings long enough to cover the previously observed reset window. Record the outcome and check Windows Reliability Monitor for a recent `LiveKernelEvent 141` and the System event log for display-driver resets. A stock reset must be investigated before tuning. Repeat Steel Nomad DX12 at stock with the same warmed run protocol, and run a separate 30-minute or longer heat-soaked VRAM integrity test with a verified memory tester. Record ambient temperature, case/fan setup, API, benchmark version, driver, board draw, core/hotspot peaks and errors. Earlier short memory passes and the older benchmark runs are historical context.
+Before any automatic clock trial, run GTA V Enhanced at stock in the same reproducible settings long enough to cover the previously observed reset window. Monitor board draw, core and hotspot temperatures under the same limits. Record the outcome and check Windows Reliability Monitor for a recent `LiveKernelEvent 141` and the System event log for display-driver resets. A stock reset must be investigated before tuning. Repeat Steel Nomad DX12 at stock with the same warmed run protocol, and run a separate 30-minute or longer heat-soaked VRAM integrity test with a verified memory tester. Record ambient temperature, case/fan setup, API, benchmark version, driver, board draw, core/hotspot peaks and errors. Earlier short memory passes and the older benchmark runs are historical context.
 
 ## Try independent offsets under supervision
 
-Proceed after stock validation for this machine. Only signed-off, observed sessions should run the following commands. Use an elevated PowerShell window if the NVAPI clock write needs it. The trial writes one P0 domain, reads back both domains, runs the same CUDA workload against a matched stock control, then verifies rollback. Clock values are NVAPI clock-domain MHz. Afterburner display values may use different units.
+Proceed after stock validation for this machine. Stay at the machine during each trial. Use an elevated PowerShell window if the NVAPI clock write needs it. The trial writes one P0 domain, reads back both domains, runs the same CUDA workload against a matched stock control, then verifies rollback. Clock values are NVAPI clock-domain MHz. Afterburner display values may use different units.
 
 ```powershell
 python -m oc_optimize --db local/windows.sqlite3 hardware-trial --supervised --nvoc $nvoc --stressor $cuda --gpu $gpu --domain core --offset-mhz 15 --seconds 30 --out local/core15.json
