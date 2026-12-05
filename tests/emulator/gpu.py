@@ -51,19 +51,34 @@ class State:
             try:
                 self.fd = os.open(self.lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
                 break
-            except FileExistsError:
+            except (FileExistsError, PermissionError):
+                # Windows reports a lock file that is pending deletion as
+                # PermissionError rather than FileExistsError.
                 if time.monotonic() > deadline:
                     raise TimeoutError("emulator state lock") from None
                 time.sleep(.002)
-        self.data = json.loads(self.path.read_text())
+        self.data = json.loads(_retry(self.path.read_text))
         return self.data
 
     def __exit__(self, *exc):
         temp = self.path.with_suffix(".tmp")
         temp.write_text(json.dumps(self.data))
-        os.replace(temp, self.path)
+        _retry(lambda: os.replace(temp, self.path))
         os.close(self.fd)
-        os.unlink(self.lock)
+        _retry(lambda: os.unlink(self.lock))
+
+
+def _retry(action, seconds=5):
+    """Windows can briefly refuse replace/unlink while another process
+    (or a scanner) still has the file open."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            return action()
+        except PermissionError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(.005)
 
 
 def read(path):

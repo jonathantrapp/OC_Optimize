@@ -20,6 +20,7 @@ import os
 import signal
 import sqlite3
 import time
+from contextlib import closing
 from multiprocessing import get_context
 
 from .nvoc import Nvoc, curve_deltas, utc_now
@@ -37,7 +38,7 @@ def _terminate(pid):
 
 def _journal(db_path, trial_id, detail):
     try:
-        with sqlite3.connect(db_path, timeout=10) as db:
+        with closing(sqlite3.connect(db_path, timeout=10)) as db, db:
             db.execute(
                 """CREATE TABLE IF NOT EXISTS hardware_event (id INTEGER PRIMARY KEY, at TEXT NOT NULL,
                    trial_id TEXT, source TEXT NOT NULL, detail TEXT NOT NULL)""")
