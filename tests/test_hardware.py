@@ -419,9 +419,10 @@ class SearchAndProfileTests(unittest.TestCase):
         self.assertTrue(all(row["target_mhz"] == rows[2]["target_mhz"] for row in rows[3:]))
         with self.assertRaisesRegex(ScanError, "infeasible"):
             build_curve([*points, VfPoint(9, 1200, 2500, 2500, 0)], recommendations, 700.0, 30)
-        lowered = build_curve([*points, VfPoint(9, 1200, 2500, 2500, 0)], recommendations, 700.0, 30,
-                              reachable_mv=1050)
-        self.assertEqual(lowered[-1]["offset_mhz"], -600)
+        # alpha.2: high-voltage points are never assumed unreachable; an
+        # infeasible flattening is rejected rather than clamped.
+        with self.assertRaisesRegex(ScanError, "infeasible"):
+            build_curve([*points, VfPoint(9, 1200, 2500, 2500, 0)], recommendations, 700.0, 30)
 
 
 class WatchdogCoreTests(unittest.TestCase):

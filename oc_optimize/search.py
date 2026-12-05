@@ -133,11 +133,15 @@ class Bracket:
     """
 
     def __init__(self, low, high, step, hint=0):
-        if step <= 0 or low > high:
+        if type(step) is not int or step <= 0 or low > high:
             raise ValueError("Invalid bracket")
         self.step = step
         self.low = -((-low) // step) * step
         self.high = high // step * step
+        if self.low > self.high:
+            # e.g. Bracket(1, 14, 15): no grid value inside the bounds. Never
+            # fall back to a value outside them (such as 0).
+            raise ValueError(f"No {step} MHz grid value lies within [{low}, {high}]")
         self.hint = min(self.high, max(self.low, hint // step * step))
         self.passed, self.failed, self.inconclusive = set(), set(), set()
 

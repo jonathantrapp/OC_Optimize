@@ -14,41 +14,51 @@ on the actual card, driver and binaries, that:
    stops sending heartbeats;
 6. ``hardware-recover`` restores stock from a deliberately pending journal.
 
-A gate is bound to the GPU UUID, driver version and the SHA-256 of both
-native executables. Experimental commands refuse to run without a matching
-passed gate.
+A gate is bound to the GPU UUID, driver version, the SHA-256 of both native
+executables, the application version, the safety envelope and the evidence
+mode (hardware or emulator). Experimental commands require the *newest* gate
+with that exact binding to have passed: a later failure revokes an earlier
+pass.
 """
 
 import json
 import time
 import uuid
 
-from .hardware import TrialSpec, recover, verify_stock, write_record
+from .hardware import TrialSpec, log_event, recover, verify_stock, write_record
 from .model import ScanError
 from .native import sha256
 from .nvoc import INTERFACE, Authorization, utc_now
-from .safety import ControlFailure
+from .safety import ControlFailure, EmergencyStop
 from .vf import eligible_points
 
 GATE_AUTHORIZATION = Authorization(core_min_mhz=-30, memory_min_mhz=-200, point_min_mhz=-30, max_lock_mv=900)
 GATE_MAX_AGE_DAYS = 30
 
 
-def binding(driver, stressor, driver_version):
+def binding(driver, stressor, driver_version, envelope):
+    import oc_optimize
+
     return {"gpu": driver.gpu.casefold(), "driver_version": driver_version, "interface": INTERFACE,
-            "nvoc_sha256": sha256(driver.binary), "stressor_sha256": sha256(stressor)}
+            "nvoc_sha256": sha256(driver.binary), "stressor_sha256": sha256(stressor),
+            "app_version": oc_optimize.__version__, "safety": envelope.as_dict(),
+            "mode": "EMULATED" if getattr(driver, "emulated", False) else "HARDWARE_MEASURED"}
 
 
-def check_gate(db, driver, stressor, driver_version):
-    row = db.execute(
-        "SELECT record FROM hardware_gate WHERE gpu=? AND passed=1 ORDER BY rowid DESC LIMIT 1",
-        (driver.gpu.casefold(),),
-    ).fetchone()
-    if row is None:
+def check_gate(db, driver, stressor, driver_version, envelope):
+    current = binding(driver, stressor, driver_version, envelope)
+    rows = db.execute("SELECT record FROM hardware_gate WHERE gpu=? ORDER BY rowid DESC",
+                      (driver.gpu.casefold(),)).fetchall()
+    if not rows:
         raise ScanError("Experimental hardware writes are disabled until hardware-integration-test passes")
-    gate = json.loads(row["record"])
-    if gate["binding"] != binding(driver, stressor, driver_version):
-        raise ScanError("The passed integration test used a different driver or native binary. Run it again.")
+    applicable = [gate for gate in (json.loads(row[0]) for row in rows) if gate.get("binding") == current]
+    if not applicable:
+        raise ScanError("No integration test matches this GPU, driver, native binaries, application version, "
+                        "safety limits and evidence mode. Run hardware-integration-test again.")
+    gate = applicable[0]
+    if not gate.get("passed"):
+        raise ScanError("The most recent integration test for this configuration failed. Experimental writes stay "
+                        "disabled until it passes again.")
     age_days = (time.time() - gate["finished_epoch"]) / 86400
     if age_days > GATE_MAX_AGE_DAYS:
         raise ScanError(f"The integration test is {age_days:.0f} days old. Run it again.")
@@ -57,8 +67,8 @@ def check_gate(db, driver, stressor, driver_version):
 
 def run_gate(session, stressor, driver_version, watchdog_factory, progress=print):
     driver = session.driver
-    gate = {"id": uuid.uuid4().hex, "started": utc_now(), "binding": binding(driver, stressor, driver_version),
-            "steps": []}
+    gate = {"id": uuid.uuid4().hex, "started": utc_now(), "mode": session.mode,
+            "binding": binding(driver, stressor, driver_version, session.envelope), "steps": []}
     passed = False
 
     def step(name, function):
@@ -148,7 +158,7 @@ def _memory_units(session, baseline):
 def _watchdog(session, watchdog_factory, point):
     """Apply a benign underclock, arm a fresh watchdog and stop heartbeats."""
     driver = session.driver
-    record = {"id": uuid.uuid4().hex, "mode": "HARDWARE_MEASURED", "created": utc_now(), "uuid": driver.gpu,
+    record = {"id": uuid.uuid4().hex, "mode": session.mode, "created": utc_now(), "uuid": driver.gpu,
               "fingerprint": session.baseline.fingerprint, "phase": "gate", "kind": "watchdog-test",
               "knobs": {"points": {str(point): -30}}, "attempted": [f"point:{point}"], "samples": [],
               "factory_limit_w": session.baseline.factory_limit_w}
@@ -165,6 +175,19 @@ def _watchdog(session, watchdog_factory, point):
     if not trip or not trip.get("verified"):
         raise ControlFailure(f"Watchdog did not verify a rollback: {trip}")
     verify_stock(driver, session.baseline, session.envelope)
+    # The trip must have latched the emergency stop for this drill's trial.
+    latch = driver.arbiter.latched()
+    if latch is None or latch.get("trial") != record["id"]:
+        raise ControlFailure(f"The watchdog trip did not latch the emergency stop for the drill: {latch}")
+    try:
+        driver.set_point_offset(point, -30)
+    except EmergencyStop:
+        pass
+    else:
+        raise ControlFailure("An experimental write was accepted after the watchdog tripped")
+    verify_stock(driver, session.baseline, session.envelope)
+    driver.arbiter.clear("integration-test watchdog drill: stock verified by readback")
+    log_event(session.db, record["id"], "gate", "watchdog drill: latched write refused; stock verified; latch cleared")
     record["watchdog"] = trip
     write_record(session.db, record, "recovered")
     return trip
@@ -172,7 +195,7 @@ def _watchdog(session, watchdog_factory, point):
 
 def _recovery(session, point):
     driver = session.driver
-    record = {"id": uuid.uuid4().hex, "mode": "HARDWARE_MEASURED", "created": utc_now(), "uuid": driver.gpu,
+    record = {"id": uuid.uuid4().hex, "mode": session.mode, "created": utc_now(), "uuid": driver.gpu,
               "fingerprint": session.baseline.fingerprint, "phase": "gate", "kind": "recovery-test",
               "knobs": {"points": {str(point): -15}}, "attempted": [f"point:{point}"], "samples": [],
               "factory_limit_w": session.baseline.factory_limit_w}

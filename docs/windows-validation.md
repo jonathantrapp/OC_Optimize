@@ -17,9 +17,10 @@ Scope: Windows 11 x64, RTX 3070 Founders Edition (PCI `0x248410DE`, subsystem `0
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Version <release-tag>
 oc-optimize.cmd doctor --json local\doctor.json
+oc-optimize.cmd self-test
 ```
 
-**Pass:** `doctor` reports `interface_ok: true` (`oc-optimize-nvoc/3 4c05f975…`) and `manifest_ok: true`, and the stressor responds. If you build locally instead (`scripts\build-native.ps1`), the same checks apply to `dist\oc-optimize-native`.
+**Pass:** `self-test` prints `Watchdog self-test PASSED` (the watchdog process trips, rolls back, latches the emergency stop and journals, with no GPU involved), and `doctor` reports `interface_ok: true` (`oc-optimize-nvoc/3 4c05f975…`) and `manifest_ok: true`, and the stressor responds. If you build locally instead (`scripts\build-native.ps1`), the same checks apply to `dist\oc-optimize-native`.
 
 ## 2. Stock behaviour outside OC Optimize
 
@@ -53,12 +54,12 @@ About 5–10 minutes. It runs these steps in order and stops at the first failur
 | voltage-point lock under load | locks the driver point nearest 800 mV under Vulkan load; the measured voltage and clock must match the table | lock ≤ 900 mV |
 | P0 core offset round trip | −30 MHz core P0 offset, read back, roll back | −30 MHz core |
 | memory unit calibration | −200 MHz NVAPI memory delta under the VRAM workload; measures the effective memory clock change | −200 MHz memory |
-| independent watchdog rollback | a fresh watchdog process is armed and heartbeats stop; it must restore stock on its own | −30 MHz point |
+| independent watchdog rollback | a fresh watchdog process is armed and heartbeats stop; it must restore stock on its own and latch the emergency stop; a further write must be refused; the drill then clears its latch | −30 MHz point |
 | journal recovery | a pending journal entry is recovered with `recover()` | −15 MHz point |
 
 All gate writes lower clocks or voltage relative to stock.
 
-**Pass:** `Integration test PASSED`. Record `memory_calibration.clock_ratio` (effective memory MHz per NVAPI MHz) and `stock_peak_voltage_mv` from `local\gate.json`. The pass is bound to the GPU UUID, the driver version and the SHA-256 of both native binaries, and expires after 30 days.
+**Pass:** `Integration test PASSED`. Record `memory_calibration.clock_ratio` (effective memory MHz per NVAPI MHz) and `stock_peak_voltage_mv` from `local\gate.json`. The pass is bound to the GPU UUID, the driver version, the SHA-256 of both native binaries, the application version and the safety limits, and expires after 30 days. If a later integration test with the same binding fails, writes are disabled again.
 
 Things that can legitimately fail here, and what each means:
 - *VRAM workload not in P0*: P0 memory offsets wouldn't apply to it. Report it: the light Vulkan load inside the VRAM workload isn't holding P0 on your system.
@@ -93,7 +94,7 @@ oc-optimize.cmd --db $db hardware-vf-scan --supervised --gpu $gpu --voltage-poin
 - Each probe locks one point (`set-gpc-volt-lock`), applies a single-point offset and runs the screen workload. The trial passes only if the measured voltage and effective clock reach the locked point and its target (≥ 80 % of loaded samples). Otherwise it's *inconclusive* and the bin ends `unreachable`.
 - Bracketing on a 15 MHz grid: passes expand toward the ceiling, the first failure triggers bisection, and the next bin starts from the neighbour's result. The best pass is re-run as an extended confirmation (CUDA + mixed, 120 s). If confirmation fails, the candidate steps down by 15 MHz.
 - After an unstable result or a recovered driver reset, the controller verifies stock readback and then requires a stock CUDA run within 3 % of the session reference before it continues. If that check fails, the campaign stops.
-- To resume after an interruption, use `--resume <campaign>`. Completed trials are replayed, not re-run.
+- To resume after an interruption, use `--resume <campaign>` with the **same** settings. Completed trials are replayed, not re-run. A resume with different settings, or a campaign containing another GPU's trials, is refused.
 
 **Pass:** completes with `bins[*].coverage` of `bracketed` or `passed to authorized maximum`, all trials `completed`, `rejected` or `inconclusive` (none `pending` or `aborted`), and profiles in `local\profiles\`. If a bin is `passed to authorized maximum`, widen `--offset-max-mhz` in steps (for example 90, then 150). A pass at a ceiling never authorizes anything above it.
 
@@ -103,10 +104,10 @@ oc-optimize.cmd --db $db hardware-vf-scan --supervised --gpu $gpu --voltage-poin
 oc-optimize.cmd --db $db hardware-vram-scan --supervised --gpu $gpu --memory-max-mhz 600 --out local\vram-1.json
 ```
 
-- Values are NVAPI P0 memory delta MHz, and only `[0, --memory-max-mhz]` is ever written.
+- Values are NVAPI P0 memory delta MHz. Probes start at `--memory-min-mhz` (or one step above 0); offset 0 is the stock reference, reported as `baseline`, not a probe. Only `[min, --memory-max-mhz]` is ever written.
 - Every probe runs the VRAM integrity workload: memcpy/memset/transpose/elementwise kernels with slab verification and resident re-checks, plus a light Vulkan load to hold P0. The measured memory clock must match the stock clock plus the calibrated change.
 - Integrity errors are *unstable*. A work rate more than 1.5 % below the best lower offset is a *throughput regression* (error-correction replay) and is treated as a failure.
-- The screened stable offset, minus a 50 MHz margin, is then heat-soaked: 20 minutes of VRAM work plus 2 minutes mixed. If that fails, the offset steps down by the margin.
+- The screened stable offset, minus a 50 MHz margin, is then heat-soaked: 20 minutes of VRAM work plus 2 minutes mixed. If that fails, the offset steps down by the margin (at least one step), never below the minimum.
 
 **Pass:** `heat_soaked_mhz` is set. Raise `--memory-max-mhz` only after reviewing the probe table.
 
@@ -116,7 +117,7 @@ oc-optimize.cmd --db $db hardware-vram-scan --supervised --gpu $gpu --memory-max
 oc-optimize.cmd --db $db hardware-recover --supervised --gpu $gpu
 ```
 
-Recovery zeroes every writable knob (lock, curve, memory and core offsets), then verifies stock readback, valid telemetry and the factory power limit. Use it after any `ControlFailure: Hardware rollback is unverified`, after killing the app, or after a system crash. If recovery itself fails, close all tools and reboot, then run `hardware-check` and confirm stock before doing anything else.
+Recovery zeroes every writable knob (lock, curve, memory and core offsets), then verifies stock readback, valid telemetry and the factory power limit, and only then clears a latched emergency stop. While the emergency stop is latched (after any watchdog trip) every experimental write and every supervised command is refused. Use it after any `ControlFailure: Hardware rollback is unverified`, after killing the app, or after a system crash. If recovery itself fails, close all tools and reboot, then run `hardware-check` and confirm stock before doing anything else.
 
 ## 10. Validate a profile for daily-use candidacy
 
@@ -126,7 +127,7 @@ Pick a profile from `local\profiles\` (`cap-<mV>mV.json`, roles performance/effi
 oc-optimize.cmd --db $db hardware-validate-profile --supervised --gpu $gpu --profile local\profiles\cap-900mV.json
 ```
 
-This applies the whole curve without a lock and runs CUDA, Vulkan and mixed workloads (180 s each), six load transitions (mixed 10 s, idle 5 s), VRAM if the profile has a memory offset, and a 20-minute mixed heat soak. Throughout, the voltage must stay at or below the cap and the clock must never exceed the curve. On a pass, the profile becomes `daily-candidate`.
+This applies the whole curve without a lock and runs CUDA, Vulkan and mixed workloads (180 s each), six load transitions (mixed 10 s, idle 5 s), VRAM if the profile has a memory offset, and a 20-minute mixed heat soak. Throughout, the voltage must stay at or below the cap and the clock must never exceed the curve. A pass with the default durations (at least 60 s per workload and a 10-minute soak) makes the profile `daily-candidate`. Any later validation that does not pass revokes that tier. A profile file that fails schema or consistency checks is refused before anything is written.
 
 Then validate it in your own workloads. Apply the `.nvoc.csv` manually with stock NVOC, or enter the values in your tool of choice, and re-run section 2 at the profile. Import the 3DMark results with `--configuration cap-900mV`. OC Optimize never applies profiles at startup.
 
@@ -145,4 +146,4 @@ The report contains `characterization.md`, `vf-curve.csv`/`.svg` (stock against 
 - Missing or implausible voltage or effective clock, voltage above the 1,100 mV ceiling, a power limit different from the factory value, any change to the protection plane, a readback mismatch, or a write that reads back as stock all stop the campaign.
 - A new Windows display-driver event, or a silent revert to stock after load, is a *driver reset*. The campaign continues only after a clean stock baseline.
 - A workload hung past its deadline is killed and counted as *unstable*, with rollback and a clean baseline.
-- If the controller stops heartbeating or dies, the watchdog process rolls back on its own. A watchdog trip for a thermal or power limit ends the trial as *inconclusive*. A trip for invalid telemetry or an unverified rollback stops the campaign.
+- If the controller stops heartbeating or dies, the watchdog process latches the emergency stop and rolls back on its own. Any watchdog trip stops the campaign; run `hardware-recover` before the next command.

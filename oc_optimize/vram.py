@@ -40,10 +40,22 @@ class VramConfig:
     max_trials: int = 40
 
     def __post_init__(self):
-        if not 0 <= self.min_mhz < self.max_mhz or self.step_mhz < 10 or self.margin_mhz < 0:
-            raise ValueError("Use 0 <= min < max memory offsets, a step of at least 10 MHz and a non-negative margin")
+        ints = (self.max_mhz, self.min_mhz, self.step_mhz, self.margin_mhz, self.max_trials)
+        if any(type(value) is not int for value in ints):
+            raise ValueError("Memory offsets, step, margin and trial budget must be integers")
+        if not 0 <= self.min_mhz < self.max_mhz or self.step_mhz < 10 or not 0 <= self.margin_mhz <= 1000:
+            raise ValueError("Use 0 <= min < max memory offsets, a step of at least 10 MHz and a 0–1000 MHz margin")
         if not 0 < self.regression < .2 or not 20 <= self.screen_seconds <= 900 or not 5 <= self.soak_minutes <= 60:
             raise ValueError("Use a 0–20 % regression threshold, 20–900 s screens and a 5–60 minute soak")
+        if not 1 <= self.max_trials <= 500:
+            raise ValueError("Use a memory trial budget of 1–500")
+        Bracket(self.floor_mhz, self.max_mhz, self.step_mhz)  # rejects an empty probe grid
+
+    @property
+    def floor_mhz(self):
+        """Lowest offset ever probed. Offset 0 is the stock reference workload
+        (reported as ``baseline``), never a probe."""
+        return max(self.min_mhz, self.step_mhz)
 
 
 def expected_clock(stock_mhz, offset, ratio):
@@ -65,9 +77,11 @@ def characterize_memory(session, config, campaign, calibration, completed=None, 
     if ratio is None or not .2 <= ratio <= 5:
         raise ScanError("Run hardware-integration-test first: the memory clock ratio is not calibrated")
     completed = completed or {}
+    # The stock reference is the throughput baseline for regression checks;
+    # it is not recorded in the bracket, so probing starts at the minimum.
     rates = {0: primary_rate(reference)}
-    bracket = Bracket(config.min_mhz, config.max_mhz, config.step_mhz, config.min_mhz or config.step_mhz)
-    bracket.record(0, "pass")
+    floor = config.floor_mhz
+    bracket = Bracket(floor, config.max_mhz, config.step_mhz, floor)
     log = []
     trials = 0
 
@@ -103,23 +117,32 @@ def characterize_memory(session, config, campaign, calibration, completed=None, 
         log.append(entry)
 
     screened = bracket.stable
-    candidate = None if screened is None else max(0, screened - config.margin_mhz) // config.step_mhz * config.step_mhz
-    soak = None
-    while candidate:
+
+    def on_grid(value):
+        value = value // config.step_mhz * config.step_mhz
+        return value if value >= floor else None
+
+    # Heat soak: start one margin below the screened result and step down by
+    # at least one grid step after each failure, so every iteration either
+    # tests a new, strictly lower offset or ends. Never below the minimum.
+    candidate = None if screened is None else on_grid(screened - config.margin_mhz)
+    decrement = max(config.margin_mhz, config.step_mhz)
+    soak = soaked = None
+    while candidate is not None:
         record = run(candidate, "vram-soak", (f"vram@{config.soak_minutes * 60}", "mixed@120"), config.screen_seconds)
         soak = {"offset_mhz": candidate, "trial": record["id"], "outcome": record["outcome"], "fault": record["fault"]}
         if record["outcome"] == "passed":
+            soaked = candidate
             break
         if record["outcome"] not in ("unstable", "driver_reset"):
-            candidate = None
             break
-        candidate = max(0, candidate - config.margin_mhz)
+        candidate = on_grid(candidate - decrement)
     return {
         "at": utc_now(), "campaign": campaign, "units": "NVAPI P0 memory delta MHz",
         "clock_ratio": ratio, "stock_memory_mhz": stock, "authorized": [config.min_mhz, config.max_mhz],
         "probes": log, "screened_stable_mhz": screened, "first_failed_mhz": bracket.ceiling,
-        "coverage": bracket.status, "heat_soaked_mhz": candidate if soak and soak["outcome"] == "passed" else None,
-        "soak": soak, "margin_mhz": config.margin_mhz,
+        "coverage": bracket.status, "heat_soaked_mhz": soaked, "soak": soak, "margin_mhz": config.margin_mhz,
+        "baseline": {"offset_mhz": 0, "source": "stock reference workload (not a probe)", "rate": rates[0]},
     }
 
 

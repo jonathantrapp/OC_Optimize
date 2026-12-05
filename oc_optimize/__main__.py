@@ -6,6 +6,7 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
+from . import __version__
 from .engine import SCAN_VERSION, Scan
 from .history import import_csv
 from .model import Limits, ScanError, finite_number
@@ -19,6 +20,7 @@ from .workloads import WORKLOADS
 
 def parser():
     root = argparse.ArgumentParser(description="OC Optimize for NVOC v0.3.1-alpha.1")
+    root.add_argument("--version", action="version", version=f"OC Optimize {__version__}")
     root.add_argument("--db", type=Path, default=Path("experiments.sqlite3"))
     commands = root.add_subparsers(dest="command", required=True)
     scan = commands.add_parser("simulate", help="Run or resume a simulated experiment")
@@ -45,6 +47,9 @@ def parser():
 
     doctor = commands.add_parser("doctor", help="Check the installation and native bundle (read-only)")
     doctor.add_argument("--json", type=Path)
+
+    selftest = commands.add_parser("self-test", help="GPU-free test of the watchdog process and emergency stop")
+    selftest.add_argument("--json", type=Path)
 
     estimate = commands.add_parser("estimate", help="Estimate hardware campaign trials and runtime")
     estimate.add_argument("--voltage-points", type=int, default=8)
@@ -176,7 +181,7 @@ HARDWARE = {
 TOOLS = {
     "doctor": ("native", "doctor"), "estimate": ("campaigns", "estimate_command"),
     "benchmark": ("benchmark", "command"), "hardware-report": ("hwreport", "command"),
-    "import-3dmark": ("history", "import_3dmark_command"),
+    "import-3dmark": ("history", "import_3dmark_command"), "self-test": ("selftest", "command"),
 }
 
 

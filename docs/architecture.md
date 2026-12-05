@@ -7,8 +7,10 @@
 | `nvoc.py` | Adapter for the patched `nvoc-cli` (interface `oc-optimize-nvoc/3`): exact invocation prefix, JSON envelope parsing, `Authorization` bounds, V/F table parsing, telemetry, readback. It refuses an unauthorized write before starting a process. |
 | `safety.py` | The envelope (220 W, 78/93 °C stop, 70/85 °C start, 1,100 mV ceiling), `telemetry_fault`, and the failure taxonomy (below). |
 | `hardware.py` | `HardwareSession`: identity, stock verification, cool-down, journaled writes, readback, workloads with live telemetry, operating-point verification, rollback, clean-baseline checks, `recover()`. |
-| `hwwatchdog.py` | Independent watchdog **process** with its own NVOC connection and SQLite handle. Heartbeat, deadline, telemetry and limit checks. Rolls back and journals on its own. |
-| `gate.py` | Integration test and its binding (UUID, driver, binary SHA-256, 30-day expiry). |
+| `arbiter.py` | Per-GPU interprocess arbitration: one controller per GPU across databases (session lock), a write lock around every native write, and the persisted emergency-stop latch. |
+| `hwwatchdog.py` | Independent watchdog **process** with its own NVOC connection and SQLite handle. Heartbeat, deadline, telemetry and limit checks. Latches the e-stop, then rolls back and verifies under the write lock, and journals on its own. |
+| `selftest.py` | GPU-free `self-test` of the watchdog process, latch and journal (also run in the frozen bundle in CI). |
+| `gate.py` | Integration test and its binding (UUID, driver, binary SHA-256, app version, safety envelope, evidence mode, 30-day expiry). The newest gate with the current binding must have passed. |
 | `vf.py` | Driver-bin selection, per-bin `Bracket`, confirmation, conservative interpolation. |
 | `vram.py` | Memory bracketing, regression detection, heat soak, unit calibration. |
 | `profiles.py` | Flattened, margin-reduced profile curves, tiers, validation plan, NVOC CSV export. |
@@ -32,12 +34,23 @@
 
 `telemetry_fault` requires core temperature, power draw, enforced power limit, voltage and the *effective* graphics clock. Each must be finite, non-boolean and plausible (voltage 400–1,100 mV or the configured ceiling, clock 0–3,000 MHz). A missing or out-of-range reading counts as invalid telemetry, a `ControlFailure`, never a limit.
 
+## Emergency stop and write arbitration
+
+Lock files live in `OC_OPTIMIZE_LOCK_DIR`, else `%LOCALAPPDATA%\OC_Optimize\locks`, else `~/.local/state/oc-optimize/locks`:
+- `<uuid>.session.lock`: held by the single controller of a GPU for a whole command, whatever database it uses.
+- `<uuid>.write.lock`: held around every native write by any process, and by the watchdog for its whole rollback and readback.
+- `<uuid>.estop`: the latch. While it exists every experimental write (non-zero offset, voltage lock) is refused in every process. Writes back to stock are always allowed.
+
+On a trip the watchdog **sets the latch first**, terminates the stressor, waits for the write lock (an in-flight native call finishes, bounded by the 8 s command timeout), then rolls back and verifies while holding it. Every writer **checks the latch after taking the write lock**, so any experimental write either completed before the rollback (and is undone by it) or is refused. This does not depend on polling. The controller also heartbeats and checks the watchdog before and after each write and between readbacks, checks again right after starting each stressor (killing it if latched), latches if the watchdog process has died, and verifies stock (restoring if needed) at the end of every supervised command. A tripped watchdog stays tripped. Any trip, including a thermal or power trip, stops the campaign. Only `hardware-recover` (after verified stock) clears the latch; the integration test's watchdog drill clears its own latch after verifying stock and that a write was refused.
+
 ## Journal
 
 SQLite in WAL mode (`synchronous=FULL`), one controller per database (OS file lock). Tables:
 - `hardware_trial`: one JSON record per trial. It holds the knobs, `attempted` (written before each write), samples, results, operating-point summaries, readback, rollback verification, and baseline-after checks. States: `pending` → `completed | rejected | inconclusive | aborted | recovered`.
 - `hardware_gate`: integration-test records.
-- `hardware_result`: saved `vf`, `vram`, `memory-units` and `profile-validation` payloads.
+- `hardware_result`: saved `vf`, `vram`, `memory-units` and `profile-validation` payloads, each with `provenance` (GPU, driver, evidence mode, calibration, campaign). Lookups (for example the VRAM offset used in V/F profiles) only use results whose provenance matches.
+- `hardware_campaign`: the immutable configuration of each campaign and its SHA-256 (an UPDATE trigger aborts). `--resume` requires an identical configuration; replayed trials must come from the same GPU and configuration hash, with matching settings, workloads, durations and authorization.
+- Every record carries `mode`: `HARDWARE_MEASURED`, or `EMULATED` when produced by the test emulator. Reports and the dashboard show it.
 - `hardware_event`: watchdog, controller and recovery events.
 
 ## Units
@@ -59,12 +72,12 @@ SQLite in WAL mode (`synchronous=FULL`), one controller per database (OS file lo
 
 ## Search on hardware
 
-`Bracket(low, high, step, hint)` expands geometrically on passes, descends on early failures and bisects to one 15 MHz step. An inconclusive probe ends the bin. `budget.estimate` simulates the same bracket to predict probe counts. `benchmark.py` measures this method against random search, a grid and the GP on synthetic silicon. The GP remains the simulator's joint-stage optimizer.
+`Bracket(low, high, step, hint)` rejects a grid with no value inside the bounds, then expands geometrically on passes, descends on early failures and bisects to one 15 MHz step. An inconclusive probe ends the bin. `budget.estimate` simulates the same bracket to predict probe counts. `benchmark.py` measures this method against random search, a grid and the GP on synthetic silicon. The GP remains the simulator's joint-stage optimizer.
 
 ## Profiles
 
-`build_curve` takes, for each point, the confirmed offset minus the margin (default 30 MHz). Points between tested bins use the smaller neighbour offset. Points outside the tested span keep stock. The curve is made non-decreasing and is flat above the cap voltage. A cap is skipped (`skipped_caps`) when it would need more than the guarded range. JSON holds the points, roles, measured confirmation power, tier and validation history. `.nvoc.csv` holds µV, kHz, delta kHz and default kHz for manual use with stock NVOC.
+`interpolate` labels every point `measured` (its bin confirmed), `interpolated` (both nearest tested bins confirmed: the smaller offset), `tested-unconfirmed` (failed, inconclusive, unreachable or budget-limited: stock or lower) or `untested` (stock). It never interpolates across a tested bin that did not confirm. `build_curve` gives each point an upper bound from its own evidence (offset minus the margin, 0–300 MHz, default 30) and takes the suffix minimum, so lower points are lowered to keep the curve non-decreasing and flat above the cap; no point is ever raised above its bound (`lowered` marks the ones that were reduced). A cap that would need an offset outside the guarded range is skipped (`skipped_caps`); nothing assumes higher-voltage points are unreachable. `check_profile` validates schema, bounds, curve consistency, provenance and validation history before a profile is used. Daily-candidate needs a full-length pass (≥ 60 s per workload, ≥ 10 min soak); any later non-pass revokes it (`revoked`). JSON holds the points, roles, measured confirmation power, tier and validation history. `.nvoc.csv` holds µV, kHz, delta kHz and default kHz for manual use with stock NVOC.
 
 ## Native bundle
 
-`manifest.json` holds the interface, upstream tag and commit, the nvapi gitlink, the toolchain, the patch SHA-256, the NVRTC wheel SHA-256, the stressor features and the SHA-256 of each file. `install.ps1` and `doctor` verify all of them.
+`manifest.json` must list at least `nvoc-cli` and the stressor, each with a 64-hex SHA-256, and every listed file must verify. It holds the interface, upstream tag and commit, the nvapi gitlink, the toolchain, the patch SHA-256, the NVRTC wheel SHA-256, the stressor features and the SHA-256 of each file. `install.ps1` and `doctor` verify all of them.

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -13,6 +14,7 @@ from .nvoc import INTERFACE, UPSTREAM
 
 NVOC_NAMES = ("nvoc-cli.exe", "nvoc-cli")
 STRESSOR_NAMES = ("cli-stressor-cuda-rs.exe", "cli-stressor-cuda-rs")
+SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 def candidate_dirs():
@@ -54,12 +56,32 @@ def verify_manifest(folder):
         problems.append(f"manifest interface {manifest.get('interface')!r} differs from {INTERFACE!r}")
     if manifest.get("upstream_commit") != UPSTREAM:
         problems.append("manifest upstream commit differs from the pinned commit")
-    for name, expected in (manifest.get("files") or {}).items():
+    files = manifest.get("files")
+    if not isinstance(files, dict) or not files:
+        problems.append("manifest lists no files")
+        files = {}
+    names = set(files)
+    if not names & set(NVOC_NAMES):
+        problems.append("manifest does not cover the nvoc-cli executable")
+    if not names & set(STRESSOR_NAMES):
+        problems.append("manifest does not cover the stressor executable")
+    for name, expected in files.items():
+        relative = Path(str(name))
+        if (not isinstance(name, str) or relative.is_absolute() or ".." in relative.parts
+                or len(relative.parts) != 1 or "\\" in name or ":" in name):
+            problems.append(f"manifest entry {name!r} is not a plain file name")
+            continue
+        if not isinstance(expected, str) or not SHA256.fullmatch(expected):
+            problems.append(f"{name} has no valid SHA-256 in the manifest")
+            continue
         path = Path(folder) / name
         if not path.is_file():
             problems.append(f"{name} is missing")
         elif sha256(path) != expected:
             problems.append(f"{name} failed SHA-256 verification")
+    for name in (*NVOC_NAMES, *STRESSOR_NAMES):
+        if (Path(folder) / name).is_file() and name not in names:
+            problems.append(f"{name} is present but not covered by the manifest")
     return {"present": True, "ok": not problems, "problems": problems, "manifest": manifest}
 
 

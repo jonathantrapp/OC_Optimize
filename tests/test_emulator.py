@@ -290,7 +290,8 @@ class CampaignTests(EmulatorCase):
         profile = self.emu.path / "profiles" / (vf["profiles"][0]["name"] + ".json")
         self.assertTrue(profile.with_suffix(".nvoc.csv").is_file())
         os.environ["FAKE_TIME_SCALE"] = ".01"
-        campaigns.validate(self.emu.args(profile=profile, seconds=10, soak_minutes=5, _no_watchdog=True))
+        # daily-candidate needs the full-length plan (>= 60 s per workload, >= 10 min soak).
+        campaigns.validate(self.emu.args(profile=profile, seconds=60, soak_minutes=10, _no_watchdog=True))
         validated = json.loads(profile.read_text())
         self.assertEqual(validated["tier"], "daily-candidate")
         self.assertEqual(validated["validation"][-1]["outcome"], "passed")
@@ -301,7 +302,8 @@ class CampaignTests(EmulatorCase):
         self.assertTrue(data["gate"]["passed"])
         self.assertEqual({r["voltage_mv"] for r in data["vf"]["curve"] if r["coverage"]}, {800.0, 900.0})
         self.assertIn("daily-candidate", {p["tier"] for p in data["profiles"]})
-        self.assertTrue(all(t["mode"] == "HARDWARE_MEASURED" for t in data["trials"]))
+        # Emulator evidence is labelled EMULATED, never HARDWARE_MEASURED.
+        self.assertTrue(all(t["mode"] == "EMULATED" for t in data["trials"]))
         for name in ("characterization.md", "vf-curve.csv", "vf-curve.svg", "vram-probes.csv", "trials.csv"):
             self.assertTrue((report / name).is_file(), name)
         with connect(self.emu.db, readonly=True) as db:
@@ -313,9 +315,11 @@ class CampaignTests(EmulatorCase):
         recommendations = [{"index": p.index, "voltage_mv": p.voltage_mv, "default_mhz": p.default_mhz,
                             "offset_mhz": 150, "source": "test"} for p in curve]
         # Flattened at 900 mV, but 150 MHz above the 120 MHz synthetic headroom.
-        rows = build_curve(curve, recommendations, 900.0, 0, reachable_mv=1090)
-        profile = {"name": "too-fast", "tier": "extended", "uuid": GPU, "campaign": None, "cap_mv": 900.0,
-                   "memory_offset_mhz": 0, "points": rows, "applicable_at_startup": False, "validation": []}
+        rows = build_curve(curve, recommendations, 900.0, 0)
+        cap_mhz = max(row["target_mhz"] for row in rows)
+        profile = {"name": "too-fast", "tier": "extended", "uuid": GPU, "campaign": "test", "mode": "EMULATED",
+                   "cap_mv": 900.0, "cap_mhz": cap_mhz, "margin_mhz": 0, "memory_offset_mhz": 0, "points": rows,
+                   "applicable_at_startup": False, "validation": []}
         path = self.emu.path / "too-fast.json"
         path.write_text(json.dumps(profile))
         campaigns.validate(self.emu.args(profile=path, seconds=10, soak_minutes=1, _no_watchdog=True))

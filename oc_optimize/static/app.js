@@ -171,6 +171,14 @@ function knobs(r) {
 }
 
 function hardware(hw) {
+  const mode = hw?.mode ?? "NO DATA";
+  const banner = $("hw-mode");
+  banner.dataset.mode = mode.startsWith("MIXED") ? "MIXED" : mode;
+  banner.textContent = {
+    "HARDWARE_MEASURED": "Evidence: HARDWARE_MEASURED · supervised trials on a physical GPU",
+    "EMULATED": "Evidence: EMULATED · test-only GPU emulator, not hardware measurements",
+    "NO DATA": "Evidence: no hardware records",
+  }[mode] ?? `Evidence: ${mode} · only HARDWARE_MEASURED rows are measurements`;
   const gate = hw?.gate;
   const node = $("hw-gate");
   node.dataset.passed = gate ? String(gate.passed) : "";
@@ -186,14 +194,14 @@ function hardware(hw) {
   text("hw-vram-caption", vram ? `VRAM probes · screened ${unit(vram.screened_stable_mhz, "")} · heat-soaked ${unit(vram.heat_soaked_mhz, "")} (NVAPI P0 delta MHz)` : "VRAM probes (NVAPI P0 delta)");
   table("hw-vram-rows", vram?.probes ?? [], [(r) => unit(r.offset_mhz, " MHz"), (r) => r.outcome,
     (r) => unit(r.work_rate_ratio, "×", 3)], "No VRAM characterization yet");
-  table("hw-profile-rows", hw?.profiles ?? [], [(r) => r.name, (r) => r.tier, (r) => (r.roles ?? []).join(", "),
+  table("hw-profile-rows", hw?.profiles ?? [], [(r) => r.name, (r) => `${r.tier}${r.revoked ? " (revoked)" : ""} · ${r.mode ?? "unlabelled"}`, (r) => (r.roles ?? []).join(", "),
     (r) => unit(r.cap_mv, " mV", 1), (r) => unit(r.cap_mhz, " MHz"), (r) => unit(r.margin_mhz, " MHz"),
     (r) => unit(r.memory_offset_mhz, " MHz"), (r) => (r.validation ?? []).map((v) => v.outcome).join(", ") || "not validated"],
     "No hardware profiles yet");
   table("hardware-rows", hw?.trials ?? [], [(r) => r.id.slice(0, 8), (r) => r.phase, (r) => r.tier, knobs,
     (r) => unit(r.peak_voltage_mv, " mV", 1), (r) => unit(r.median_clock_mhz, " MHz"),
     (r) => unit(r.peak_core_c, " °C", 1), (r) => unit(r.peak_hotspot_c, " °C", 1), (r) => unit(r.peak_board_w, " W", 1),
-    (r) => r.fault ?? r.outcome ?? r.state], "No supervised hardware trials in this database");
+    (r) => r.fault ?? r.outcome ?? r.state, (r) => r.mode ?? "unlabelled"], "No supervised hardware trials in this database");
   table("hw-event-rows", hw?.events ?? [], [(r) => r.at, (r) => r.source, (r) => (r.trial_id ?? "").slice(0, 8),
     (r) => r.detail], "No watchdog or recovery events");
 }

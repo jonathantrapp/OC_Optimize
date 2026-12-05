@@ -32,6 +32,7 @@ jobs:
           python -m oc_optimize report --out out
           python -m oc_optimize benchmark --quick --out out/benchmark
           python -m oc_optimize estimate --voltage-points 8 --memory-max-mhz 1000
+          python -m oc_optimize self-test
 
   native-linux:
     # Patch verification, rustfmt, clippy, Rust tests, black-box guard checks on
@@ -63,7 +64,12 @@ jobs:
             --distpath dist/bundle --workpath "$env:RUNNER_TEMP/pyinstaller" `
             --add-data "oc_optimize/static;oc_optimize/static" packaging/oc_optimize_entry.py
           Copy-Item packaging/oc-optimize.cmd dist/bundle/
-          Copy-Item LICENSE, NOTICE, README.md dist/bundle/
+          # Documentation and installer listed in packaging/bundle-files.txt
+          Get-Content packaging/bundle-files.txt | Where-Object { $_.Trim() -and -not $_.StartsWith('#') } | ForEach-Object {
+            $target = Join-Path dist/bundle $_.Trim()
+            New-Item -ItemType Directory -Force (Split-Path $target) | Out-Null
+            Copy-Item $_.Trim() $target
+          }
       - name: Smoke-test the bundle without a GPU
         shell: pwsh
         run: |
@@ -76,6 +82,13 @@ jobs:
           if ($LASTEXITCODE) { throw 'Frozen benchmark failed' }
           & $app estimate --voltage-points 4
           if ($LASTEXITCODE) { throw 'Frozen estimate failed' }
+          # Frozen multiprocessing (spawn + freeze_support): the real watchdog process trips,
+          # rolls back, verifies, latches the emergency stop and journals.
+          & $app self-test --json "$env:RUNNER_TEMP/selftest.json"
+          if ($LASTEXITCODE) { throw 'Frozen watchdog self-test failed' }
+          foreach ($doc in 'docs/windows-validation.md', 'scripts/install.ps1') {
+            if (-not (Test-Path (Join-Path dist/bundle $doc))) { throw "Bundle is missing $doc" }
+          }
           & $app doctor --json "$env:RUNNER_TEMP/doctor.json"
           $doctor = Get-Content "$env:RUNNER_TEMP/doctor.json" -Raw | ConvertFrom-Json
           if (-not $doctor.native.interface_ok) { throw 'Bundled nvoc-cli interface was not verified' }
@@ -106,6 +119,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
       - uses: actions/download-artifact@v4
         with:
           name: oc-optimize-windows-x64
@@ -114,12 +130,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum -c SHA256SUMS
+          src="oc-optimize-$GITHUB_REF_NAME-source.zip"
+          git -C source archive --format=zip --prefix="oc-optimize-$GITHUB_REF_NAME/" -o "../$src" HEAD
+          sha256sum "$src" >> SHA256SUMS
           # A release made on github.com already exists: attach the assets to it.
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" oc-optimize-windows-x64.zip SHA256SUMS \
+            gh release upload "$GITHUB_REF_NAME" oc-optimize-windows-x64.zip "$src" SHA256SUMS \
               --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" oc-optimize-windows-x64.zip SHA256SUMS \
+            gh release create "$GITHUB_REF_NAME" oc-optimize-windows-x64.zip "$src" SHA256SUMS \
               --repo "$GITHUB_REPOSITORY" --prerelease \
               --title "OC Optimize $GITHUB_REF_NAME" \
               --notes "Not hardware-validated. Requires supervised hardware validation before use: see docs/windows-validation.md."

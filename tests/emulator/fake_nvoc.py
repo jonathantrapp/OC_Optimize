@@ -85,10 +85,16 @@ def main(args):
     if command not in READERS | WRITERS:
         fail("OC Optimize guarded mode rejected this command: command or value is outside the guarded envelope.")
     path = os.environ["FAKE_GPU_STATE"]
-    if gpu.read(path)["faults"].get("hang_command") == command:
+    faults = gpu.read(path)["faults"]
+    if faults.get("hang_command") == command:
         time.sleep(30)  # outside the state lock, like a wedged NVAPI call
+    if faults.get("delay_command") == command:
+        # A slow but successful native call: the write lands after the delay.
+        time.sleep(float(faults.get("delay_seconds", 2)))
     with gpu.State(path) as state:
         state["calls"] += 1
+        if command in WRITERS:
+            state.setdefault("writes", []).append([command, *rest])
         faults = state["faults"]
         if faults.get("fail_command") == command:
             fail(f"Error: NVAPI error in {command}", 1)
@@ -100,7 +106,7 @@ def main(args):
             envelope(command, {
                 "name": "NVIDIA GeForce RTX 3070", "codename": "GA104", "bios_version": "94.04.25.00.6F",
                 "driver_version": state["driver"], "arch": {"arch": {"GA100": "GA104"}}, "ram_type": "GDDR6",
-                "ram_maker": "Samsung", "physical_frame_buffer": 8388608,
+                "ram_maker": "Samsung", "physical_frame_buffer": 8388608, "emulated": True,
                 "bus": {"bus": {"PciExpress": {"ids": {"device_id": 0x248410DE, "subsystem_id": 0x146B10DE}}}},
             })
         elif command == "get-status":

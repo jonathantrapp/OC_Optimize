@@ -2,7 +2,9 @@
 
 Every value here comes from a supervised trial record, the integration-test
 gate, or a saved characterization result. Nothing is estimated or simulated;
-missing data is reported as missing.
+missing data is reported as missing. Records produced against the test-only
+GPU emulator carry mode EMULATED and are labelled as such everywhere; they
+are never presented as hardware measurements.
 """
 
 import csv
@@ -81,6 +83,7 @@ def gates(db):
                     "memory_calibration": record.get("memory_calibration"),
                     "stock_peak_voltage_mv": record.get("stock_peak_voltage_mv"),
                     "factory_limit_w": record.get("factory_limit_w"),
+                    "mode": record.get("mode") or (record.get("binding") or {}).get("mode"),
                     "binding": record.get("binding")})
     return out
 
@@ -110,6 +113,17 @@ def vf_curve(result):
     return rows
 
 
+def evidence_mode(trial_list, gate_list):
+    """EMULATED, HARDWARE_MEASURED, MIXED (both present) or NO DATA."""
+    modes = {t.get("mode") for t in trial_list} | {g.get("mode") for g in gate_list}
+    modes = {mode if mode in ("EMULATED", "HARDWARE_MEASURED") else "UNLABELLED" for mode in modes if mode}
+    if not modes:
+        return "NO DATA"
+    if len(modes) == 1:
+        return modes.pop()
+    return "MIXED (" + ", ".join(sorted(modes)) + ")"
+
+
 def summary(db):
     vf = results(db, "vf")
     vram = results(db, "vram")
@@ -124,17 +138,17 @@ def summary(db):
             profiles[profile["name"]] = profile
     gate_list = gates(db)
     return {
-        "mode": "HARDWARE_MEASURED",
+        "mode": evidence_mode(trials(db), gate_list),
         "gate": gate_list[-1] if gate_list else None,
         "trials": trials(db, 60),
         "vf": None if latest_vf is None else {
-            "campaign": latest_vf["campaign"], "created": latest_vf["created"],
+            "campaign": latest_vf["campaign"], "created": latest_vf["created"], "mode": latest_vf.get("mode"),
             "stock_peak_voltage_mv": latest_vf.get("stock_peak_voltage_mv"),
             "curve": vf_curve(latest_vf), "skipped_caps": latest_vf.get("skipped_caps", []),
         },
         "vram": vram[-1] if vram else None,
-        "profiles": [{k: p.get(k) for k in ("name", "tier", "roles", "cap_mv", "cap_mhz", "margin_mhz",
-                                             "memory_offset_mhz", "measured", "validation")}
+        "profiles": [{k: p.get(k) for k in ("name", "tier", "mode", "roles", "cap_mv", "cap_mhz", "margin_mhz",
+                                             "memory_offset_mhz", "measured", "validation", "revoked")}
                      for p in profiles.values()],
         "events": events(db, 50),
     }
@@ -209,15 +223,23 @@ def vf_svg(curve, profiles):
 
 
 def markdown(data, profiles):
-    lines = ["# Hardware characterization report", "",
-             "All values below are HARDWARE_MEASURED by supervised trials recorded in this database. "
-             "Profiles are data files; OC Optimize never applies them at startup.", ""]
+    mode = data["mode"]
+    lines = ["# Hardware characterization report", "", f"**Evidence: {mode}.**", ""]
+    if mode == "HARDWARE_MEASURED":
+        lines.append("All values below were measured by supervised trials on the GPU recorded in this database.")
+    elif mode == "EMULATED":
+        lines.append("All values below come from the test-only GPU emulator. They are NOT hardware measurements "
+                     "and say nothing about any physical GPU.")
+    elif mode.startswith("MIXED"):
+        lines.append("This database mixes emulator and hardware records. Check the mode column of every trial; "
+                     "only HARDWARE_MEASURED rows are measurements.")
+    lines += ["Profiles are data files; OC Optimize never applies them at startup.", ""]
     gate = data["gate"]
     lines += ["## Integration test", ""]
     if gate is None:
         lines.append("No integration test recorded. Experimental writes remain disabled.")
     else:
-        lines.append(f"{'PASSED' if gate['passed'] else 'FAILED'} at {gate['created']} on {gate['gpu']}; "
+        lines.append(f"{'PASSED' if gate['passed'] else 'FAILED'} ({gate.get('mode')}) at {gate['created']} on {gate['gpu']}; "
                      f"stock loaded peak {gate['stock_peak_voltage_mv']} mV; factory limit {gate['factory_limit_w']} W.")
         lines += ["", "| step | ok | seconds | error |", "|---|---|---|---|"]
         lines += [f"| {s['name']} | {s['ok']} | {s['seconds']} | {s['error'] or ''} |" for s in gate["steps"]]
@@ -226,7 +248,7 @@ def markdown(data, profiles):
         lines.append("No V/F characterization recorded.")
     else:
         measured = [r for r in data["vf"]["curve"] if r["coverage"]]
-        lines += [f"Campaign {data['vf']['campaign']} ({data['vf']['created']}).", "",
+        lines += [f"Campaign {data['vf']['campaign']} ({data['vf']['created']}, {data['vf'].get('mode')}).", "",
                   "| point | voltage mV | stock MHz | screened | first fail | confirmed | coverage |",
                   "|---|---|---|---|---|---|---|"]
         lines += [f"| {r['index']} | {r['voltage_mv']:g} | {r['stock_mhz']:g} | {r['screened_offset_mhz']} | "
@@ -246,9 +268,11 @@ def markdown(data, profiles):
                   for p in vram["probes"]]
         if vram.get("afterburner"):
             lines.append(f"\nAfterburner mapping (operator-measured): {vram['afterburner']}")
-    lines += ["", "## Profiles", "", "| profile | tier | roles | cap mV | cap MHz | margin | memory | validations |",
-              "|---|---|---|---|---|---|---|---|"]
-    lines += [f"| {p['name']} | {p['tier']} | {', '.join(p.get('roles') or [])} | {p['cap_mv']} | {p['cap_mhz']} | "
+    lines += ["", "## Profiles", "",
+              "| profile | tier | mode | roles | cap mV | cap MHz | margin | memory | validations |",
+              "|---|---|---|---|---|---|---|---|---|"]
+    lines += [f"| {p['name']} | {p['tier']}{' (revoked daily-candidate)' if p.get('revoked') else ''} | "
+              f"{p.get('mode')} | {', '.join(p.get('roles') or [])} | {p['cap_mv']} | {p['cap_mhz']} | "
               f"{p['margin_mhz']} | {p['memory_offset_mhz']} | "
               f"{'; '.join(v['outcome'] for v in p.get('validation') or []) or 'none'} |" for p in profiles]
     lines += ["", "Tiers: screening = short single-workload pass; extended = locked-bin multi-workload "
