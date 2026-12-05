@@ -43,11 +43,16 @@ class Workload:
 
 
 CUDA_BASE = ("--profile", "low-vram", "--precisions", "fp32", "--validate-interval", "3", "--verify-slab")
+# The low-vram profile's own kernel_mixture weights gemm, which the stressor
+# rejects once --kernel-types excludes it, so the mixture is always passed
+# explicitly and derived from the same kernel list.
+VRAM_KERNELS = ("memcpy", "memset", "transpose", "elementwise")
 WORKLOADS = {
     "cuda": Workload("cuda", CUDA_BASE, description="CUDA compute with reference validation"),
     "vram": Workload(
         "vram",
-        ("--profile", "low-vram", "--precisions", "fp32", "--kernel-types", "memcpy,memset,transpose,elementwise",
+        ("--profile", "low-vram", "--precisions", "fp32", "--kernel-types", ",".join(VRAM_KERNELS),
+         "--kernel-mixture", ",".join(f"{kind}:1" for kind in VRAM_KERNELS),
          "--verify-slab", "--verify-resident-interval", "1", "--validate-interval", "3",
          "--vulkan", "--vulkan-width", "640", "--vulkan-height", "360", "--vulkan-iters", "16",
          "--vulkan-shells", "2", "--vulkan-particles", "0"),
@@ -106,6 +111,12 @@ def validate_verdict(report, expected_duration):
         raise CandidateFailure(f"Inconclusive or malformed CUDA verdict: {exc}") from exc
 
 
+def output_tail(clean, lines=12, limit=1500):
+    """The stressor's last output lines, for failures without a verdict."""
+    tail = "\n".join([line.rstrip() for line in clean.splitlines() if line.strip()][-lines:])
+    return f"\n--- stressor output (last lines) ---\n{tail[-limit:]}" if tail else " (no stressor output)"
+
+
 def evaluate(workload, verdict, text, returncode, seconds):
     """Return workload metrics or raise CandidateFailure/ControlFailure."""
     metrics = {"workload": workload.name}
@@ -114,16 +125,18 @@ def evaluate(workload, verdict, text, returncode, seconds):
         raise CandidateFailure("Vulkan engine reported a device or render error")
     if workload.verdict:
         if verdict is None:
-            raise CandidateFailure(f"Stressor produced no verdict (exit {returncode})")
+            raise CandidateFailure(f"Stressor produced no verdict (exit {returncode}){output_tail(clean)}")
         metrics.update(validate_verdict(verdict, seconds))
     if workload.graphics:
         values = fps_values(clean)
         if not values:
-            raise CandidateFailure("Vulkan render load reported no frames")
+            detail = output_tail(clean) if verdict is None else ""
+            raise CandidateFailure(f"Vulkan render load reported no frames{detail}")
         metrics["fps"] = median(values)
         metrics["fps_samples"] = len(values)
     if returncode != 0:
-        raise CandidateFailure(f"Stressor exited with status {returncode}")
+        detail = output_tail(clean) if verdict is None else ""
+        raise CandidateFailure(f"Stressor exited with status {returncode}{detail}")
     return metrics
 
 
