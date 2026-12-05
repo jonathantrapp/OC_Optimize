@@ -13,10 +13,55 @@ index 2a82074..d1bfd6e 100644
  
      if requirements.target == TargetRequirement::None {
 diff --git a/cli/src/lib.rs b/cli/src/lib.rs
-index 4d99109..21a51c5 100644
+index 4d99109..1033416 100644
 --- a/cli/src/lib.rs
 +++ b/cli/src/lib.rs
-@@ -3860,6 +3860,9 @@ fn execute_target(
+@@ -3092,7 +3092,18 @@ fn execute_backend(
+     command: Command,
+     adapter: BackendAdapter,
+ ) -> CliResult<Execution> {
+-    let discovery = discovery_backend_set(command, adapter);
++    // Stock NVOC selectors accept only an ordinal or numeric GPU ID. The
++    // guarded supervisor binds by NVML UUID each invocation so device order
++    // changes cannot redirect an NVAPI write or rollback.
++    let guarded_uuid = invocation
++        .gpu_specs
++        .first()
++        .filter(|spec| std::env::var_os("OC_OPTIMIZE_GUARDED").is_some() && spec.starts_with("GPU-"));
++    let discovery = if guarded_uuid.is_some() {
++        BackendSet::Both
++    } else {
++        discovery_backend_set(command, adapter)
++    };
+     let inventory = discover_targets(discovery)?;
+     let all_targets = inventory.targets();
+ 
+@@ -3106,8 +3117,22 @@ fn execute_backend(
+         );
+     }
+ 
+-    let selector = gpu_selector(invocation);
+-    let selected = select_targets(&all_targets, &selector)?;
++    let selected = if let Some(uuid) = guarded_uuid {
++        let mut matched = all_targets.iter().copied().filter(|target| {
++            target
++                .nvml()
++                .ok()
++                .and_then(|nvml| nvoc_core::nvml::query_nvml_uuid(nvml, target.id.0))
++                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(uuid))
++        });
++        match (matched.next(), matched.next()) {
++            (Some(target), None) => vec![target],
++            _ => return Err(CliError::new("guarded GPU UUID has no unique NVML match")),
++        }
++    } else {
++        let selector = gpu_selector(invocation);
++        select_targets(&all_targets, &selector)?
++    };
+     let filtered = selected
+         .into_iter()
+         .filter(|target| target_supports(*target, command, adapter))
+@@ -3860,6 +3885,9 @@ fn execute_target(
              if let Ok(nvml) = target.nvml()
                  && let Some(map) = value.as_object_mut()
              {
@@ -26,8 +71,21 @@ index 4d99109..21a51c5 100644
                  let (_current, max) = nvoc_core::nvml::query_nvml_pcie_link_gen(nvml, target.id.0);
                  if let Some(max) = max {
                      map.insert("max_pcie_link_gen".to_string(), json!(max));
+@@ -3896,6 +3924,12 @@ fn execute_target(
+             Ok(value)
+         }
+         Command::GetUuid => {
++            if std::env::var_os("OC_OPTIMIZE_GUARDED").is_some()
++                && let Ok(nvml) = target.nvml()
++                && let Some(uuid) = nvoc_core::nvml::query_nvml_uuid(nvml, target.id.0)
++            {
++                return Ok(Value::String(uuid));
++            }
+             let info = run(target, QueryGpuInfo)?.output;
+             Ok(Value::String(info.uuid.unwrap_or_default()))
+         }
 diff --git a/cli/src/main.rs b/cli/src/main.rs
-index 498a8b5..b4125a5 100644
+index 498a8b5..3a9b849 100644
 --- a/cli/src/main.rs
 +++ b/cli/src/main.rs
 @@ -17,8 +17,13 @@ fn main() {
@@ -38,7 +96,7 @@ index 498a8b5..b4125a5 100644
 -    let invocation = match nvoc_cli::parse_args(args) {
 +    let args: Vec<String> = std::env::args().skip(1).collect();
 +    if args == ["--oc-optimize-interface"] {
-+        println!("oc-optimize-nvoc/1 4c05f97576511f59c519953c9205bf9959ffb96b");
++        println!("oc-optimize-nvoc/2 4c05f97576511f59c519953c9205bf9959ffb96b");
 +        return;
 +    }
 +    let guarded = std::env::var_os("OC_OPTIMIZE_GUARDED").is_some();

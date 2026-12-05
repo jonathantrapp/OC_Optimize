@@ -12,7 +12,7 @@ from pathlib import Path
 from .model import ScanError, finite_number
 
 UPSTREAM = "4c05f97576511f59c519953c9205bf9959ffb96b"
-INTERFACE = f"oc-optimize-nvoc/1 {UPSTREAM}"
+INTERFACE = f"oc-optimize-nvoc/2 {UPSTREAM}"
 UUID = re.compile(r"GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 READERS = {
     "get-info", "get-uuid", "get-status", "get-settings", "get-public-vftable",
@@ -96,7 +96,7 @@ class Nvoc:
         if not UUID.fullmatch(gpu):
             raise ValueError("Supply one exact GPU UUID, including the GPU- prefix")
         self.binary = Path(binary).resolve(strict=True)
-        self.gpu = gpu
+        self.gpu = "GPU-" + gpu[4:].lower()
         self.supervised = supervised
         self.env = {key: value for key, value in os.environ.items()
                     if key.upper() not in {"NVOC_NVAPI_PATH", "NVOC_NVML_PATH"}}
