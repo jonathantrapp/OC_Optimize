@@ -1,15 +1,21 @@
-from dataclasses import asdict
-from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from dataclasses import asdict
+from pathlib import Path
 
 from oc_optimize.engine import SCAN_VERSION, Scan, regression
 from oc_optimize.history import FIELDS, import_csv
-from oc_optimize.model import Limits, ScanError, Setting, check_readback, temperature_or_power_fault
+from oc_optimize.model import (
+    Limits,
+    ScanError,
+    Setting,
+    check_readback,
+    temperature_or_power_fault,
+)
 from oc_optimize.report import export_report, snapshot
 from oc_optimize.search import next_boundary, pareto, propose
-from oc_optimize.sim import Simulator, STOCK_CURVE
+from oc_optimize.sim import STOCK_CURVE, Simulator
 from oc_optimize.store import Journal, connect
 from oc_optimize.watchdog import exclusive_writer
 
@@ -69,9 +75,9 @@ class SearchTests(unittest.TestCase):
 
     def test_pareto_preserves_tradeoffs(self):
         results = [
-            (700, dict(performance=.9, efficiency=1.3, stability=.9)),
-            (925, dict(performance=1.2, efficiency=1.05, stability=.7)),
-            (900, dict(performance=.8, efficiency=1.05, stability=.7)),
+            (700, {"performance": .9, "efficiency": 1.3, "stability": .9}),
+            (925, {"performance": 1.2, "efficiency": 1.05, "stability": .7}),
+            (900, {"performance": .8, "efficiency": 1.05, "stability": .7}),
         ]
         self.assertEqual([key for key, _ in pareto(results)], [700, 925])
 
@@ -153,9 +159,12 @@ class ExperimentTests(unittest.TestCase):
                 self.assertEqual(journal.experiment(run_id)["state"], "paused")
 
     def test_second_optimizer_is_rejected(self):
-        with exclusive_writer(self.path), self.assertRaisesRegex(ScanError, "Another optimizer"):
-            with exclusive_writer(self.path):
-                self.fail("competing optimizer acquired lock")
+        with (
+            exclusive_writer(self.path),
+            self.assertRaisesRegex(ScanError, "Another optimizer"),
+            exclusive_writer(self.path),
+        ):
+            self.fail("competing optimizer acquired lock")
 
     def test_import_is_deduplicated_and_rejects_simulation(self):
         source = self.path.parent / "benchmark.csv"

@@ -32,7 +32,7 @@ jobs:
       - name: Check the patched native build without a GPU
         shell: pwsh
         run: |
-          git clone --depth 1 --branch v0.3.1-alpha.1 --recurse-submodules https://github.com/Skyworks-Neo/nvoc.git nvoc-upstream
+          git clone -c core.autocrlf=false --depth 1 --branch v0.3.1-alpha.1 --recurse-submodules https://github.com/Skyworks-Neo/nvoc.git nvoc-upstream
           Set-Location nvoc-upstream
           if ((git rev-parse HEAD) -ne '4c05f97576511f59c519953c9205bf9959ffb96b') { throw 'Unexpected upstream revision' }
           git apply --check ../patches/nvoc-guarded-interface.patch

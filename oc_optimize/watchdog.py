@@ -1,8 +1,8 @@
 """Separate worker so a hung backend cannot stall the scan controller."""
 
+import os
 from contextlib import contextmanager
 from multiprocessing import get_context
-import os
 
 from .model import ScanError
 from .sim import Simulator
@@ -18,7 +18,7 @@ def _serve(pipe, limits, seed, fault):
                 return
             try:
                 pipe.send((True, backend.dispatch(action, payload)))
-            except Exception as exc:
+            except (ScanError, ValueError, TypeError) as exc:
                 pipe.send((False, str(exc)))
 
 

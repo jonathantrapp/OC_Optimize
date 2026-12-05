@@ -1,10 +1,10 @@
 """SQLite journal. A pending trial is committed before any backend mutation."""
 
-from contextlib import contextmanager
 import json
-from pathlib import Path
 import sqlite3
 import uuid
+from contextlib import contextmanager
+from pathlib import Path
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS experiment (

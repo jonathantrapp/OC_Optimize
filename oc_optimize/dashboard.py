@@ -1,10 +1,10 @@
 """A read-only dashboard with local assets and no external connections."""
 
+import json
+import re
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
-import json
-import re
 from urllib.parse import parse_qs, urlsplit
 
 from .report import snapshot

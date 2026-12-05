@@ -1,9 +1,9 @@
 import argparse
-from dataclasses import asdict
-from pathlib import Path
 import signal
 import sqlite3
 import sys
+from dataclasses import asdict
+from pathlib import Path
 
 from .engine import SCAN_VERSION, Scan
 from .history import import_csv

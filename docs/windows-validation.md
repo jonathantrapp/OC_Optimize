@@ -10,7 +10,7 @@ From PowerShell in the OC_Optimize checkout, build the pinned source in a siblin
 
 ```powershell
 $project = (Get-Location).Path
-git clone --branch v0.3.1-alpha.1 --recurse-submodules https://github.com/Skyworks-Neo/nvoc.git ..\nvoc-guarded
+git clone -c core.autocrlf=false --branch v0.3.1-alpha.1 --recurse-submodules https://github.com/Skyworks-Neo/nvoc.git ..\nvoc-guarded
 Set-Location ..\nvoc-guarded
 git rev-parse HEAD
 git apply --check (Join-Path $project 'patches\nvoc-guarded-interface.patch')

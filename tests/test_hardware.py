@@ -1,17 +1,30 @@
 import json
+import tempfile
+import unittest
 from pathlib import Path
 from subprocess import CompletedProcess
-import tempfile
 from types import SimpleNamespace
-import unittest
 from unittest.mock import Mock, call, patch
 
 from oc_optimize.hardware import (
-    EXPECTED_PCI, EXPECTED_SUBSYSTEM, hardware_scan, journal, measure_trial, restore,
-    validate_verdict, verify_target,
+    EXPECTED_PCI,
+    EXPECTED_SUBSYSTEM,
+    hardware_scan,
+    journal,
+    measure_trial,
+    restore,
+    validate_verdict,
+    verify_target,
 )
 from oc_optimize.model import ScanError
-from oc_optimize.nvoc import INTERFACE, Nvoc, hardware_check, parse_envelope, telemetry, telemetry_fault
+from oc_optimize.nvoc import (
+    INTERFACE,
+    Nvoc,
+    hardware_check,
+    parse_envelope,
+    telemetry,
+    telemetry_fault,
+)
 from oc_optimize.store import Journal
 
 GPU = "GPU-12345678-abcd-1234-abcd-1234567890ab"

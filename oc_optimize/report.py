@@ -1,12 +1,12 @@
 """Reproducible reports assembled only from completed trial records."""
 
-from collections import Counter
 import csv
 import json
+from collections import Counter
 from pathlib import Path
 
 from .engine import PHASES, settings_of
-from .model import Limits, MODE
+from .model import MODE, Limits
 from .search import champions, pareto
 from .sim import STOCK_CURVE
 

@@ -1,19 +1,28 @@
 """Explicitly supervised Windows bring-up with a durable rollback record."""
 
-from contextlib import contextmanager
 import json
 import os
-from pathlib import Path
 import re
-from statistics import mean
 import subprocess
 import tempfile
 import time
 import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from statistics import mean
 
 from .model import ScanError, Setting, finite_number
+from .nvoc import (
+    OFFSETS,
+    UPSTREAM,
+    Nvoc,
+    require_windows,
+    telemetry,
+    telemetry_fault,
+    utc_file,
+    utc_now,
+)
 from .search import champions, pareto, propose
-from .nvoc import Nvoc, OFFSETS, UPSTREAM, require_windows, telemetry, telemetry_fault, utc_file, utc_now
 from .store import connect, encode
 from .watchdog import exclusive_writer
 
