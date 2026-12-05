@@ -1,4 +1,5 @@
 import argparse
+from importlib import import_module
 import signal
 import sqlite3
 import sys
@@ -10,7 +11,10 @@ from .history import import_csv
 from .model import Limits, ScanError, finite_number
 from .report import export_report
 from .store import Journal, connect
+from .hardware import EXPECTED_DRIVER
+from .safety import FACTORY_BOARD_W, MAX_VOLTAGE_MV
 from .watchdog import exclusive_writer
+from .workloads import WORKLOADS
 
 
 def parser():
@@ -39,33 +43,101 @@ def parser():
     dashboard.add_argument("--host", default="127.0.0.1")
     dashboard.add_argument("--port", type=int, default=3000)
 
+    doctor = commands.add_parser("doctor", help="Check the installation and native bundle (read-only)")
+    doctor.add_argument("--json", type=Path)
+
+    estimate = commands.add_parser("estimate", help="Estimate hardware campaign trials and runtime")
+    estimate.add_argument("--voltage-points", type=int, default=8)
+    estimate.add_argument("--offset-min-mhz", type=int, default=-150)
+    estimate.add_argument("--offset-max-mhz", type=int, default=150)
+    estimate.add_argument("--screen-seconds", type=int, default=30)
+    estimate.add_argument("--confirm-seconds", type=int, default=120)
+    estimate.add_argument("--memory-max-mhz", type=int, default=0)
+    estimate.add_argument("--soak-minutes", type=int, default=20)
+
+    bench = commands.add_parser("benchmark", help="Compare search algorithms on synthetic silicon")
+    bench.add_argument("--out", type=Path, default=Path("out/benchmark"))
+    bench.add_argument("--seeds", type=int, default=6)
+    bench.add_argument("--budget", type=int, default=30)
+    bench.add_argument("--quick", action="store_true", help="Small configuration for CI smoke tests")
+
+    report_hw = commands.add_parser("hardware-report", help="Export hardware characterization reports")
+    report_hw.add_argument("--out", type=Path, default=Path("out/hardware"))
+
+    marks = commands.add_parser("import-3dmark", help="Import a 3DMark result export (XML) as hardware evidence")
+    marks.add_argument("xml", type=Path)
+    marks.add_argument("--configuration", required=True, help="Profile or settings label for this run")
+    marks.add_argument("--benchmark", default="Steel Nomad")
+    marks.add_argument("--score-tag", help="XML element holding the score, when the export has several scores")
+    marks.add_argument("--driver", default="")
+
     hardware = commands.add_parser("hardware-check", help="Capture Windows NVOC settings, curves and telemetry")
-    hardware.add_argument("--nvoc", type=Path, required=True)
+    hardware.add_argument("--nvoc", type=Path)
     hardware.add_argument("--gpu", required=True, help="Exact NVIDIA GPU UUID")
     hardware.add_argument("--out", type=Path, default=Path("local/hardware-check.json"))
     hardware.add_argument("--samples", type=int, default=1)
     hardware.add_argument("--interval-s", type=float, default=1)
     hardware.add_argument("--expect-core-mhz", type=int, default=0)
     hardware.add_argument("--expect-memory-mhz", type=int, default=0)
+
+    units = commands.add_parser("hardware-memory-units",
+                                help="Read-only: map an Afterburner memory offset to the NVAPI P0 delta")
+    units.add_argument("--nvoc", type=Path)
+    units.add_argument("--stressor", type=Path)
+    units.add_argument("--gpu", required=True)
+    units.add_argument("--afterburner-offset", type=int, required=True)
+
     for name, help_text in (
-        ("hardware-trial", "Run one bounded supervised Windows offset validation"),
-        ("hardware-recover", "Verify stock rollback for an interrupted Windows validation"),
-        ("hardware-scan", "Run a bounded supervised Windows optimization campaign"),
+        ("hardware-integration-test", "Supervised integration test that unlocks experimental writes"),
+        ("hardware-vf-scan", "Per-voltage-point V/F characterization (supervised)"),
+        ("hardware-vram-scan", "Adaptive VRAM characterization within authorized bounds (supervised)"),
+        ("hardware-validate-profile", "Validate a whole-curve profile for daily-use candidacy (supervised)"),
+        ("hardware-trial", "One bounded P0 offset trial (supervised)"),
+        ("hardware-recover", "Verify stock rollback for an interrupted trial"),
     ):
-        supervised = commands.add_parser(name, help=help_text)
-        supervised.add_argument("--nvoc", type=Path, required=True)
-        supervised.add_argument("--gpu", required=True)
-        supervised.add_argument("--supervised", action="store_true")
-        supervised.add_argument("--out", type=Path, default=Path(f"local/{name}.json"))
-        if name != "hardware-recover":
-            supervised.add_argument("--stressor", type=Path, required=True)
-            supervised.add_argument("--seconds", type=int, default=30)
+        command = commands.add_parser(name, help=help_text)
+        command.add_argument("--nvoc", type=Path, help="Defaults to the installed bundle")
+        command.add_argument("--stressor", type=Path, help="Defaults to the installed bundle")
+        command.add_argument("--gpu", required=True, help="Exact NVIDIA GPU UUID")
+        command.add_argument("--supervised", action="store_true", help="Confirm you are physically supervising")
+        command.add_argument("--driver", default=EXPECTED_DRIVER, help="Required NVIDIA driver version")
+        command.add_argument("--out", type=Path, default=Path(f"local/{name}.json"))
+        command.add_argument("--board-w", type=int, default=FACTORY_BOARD_W, help="Stop above this board draw (<= 220)")
+        command.add_argument("--core-c", type=int, default=78)
+        command.add_argument("--hotspot-c", type=int, default=93)
+        command.add_argument("--max-voltage-mv", type=int, default=MAX_VOLTAGE_MV,
+                             help="Telemetry ceiling; also caps voltage locks (<= 1100)")
+        if name in ("hardware-vf-scan", "hardware-vram-scan"):
+            command.add_argument("--resume", metavar="CAMPAIGN")
+            command.add_argument("--max-trials", type=int, default=200 if name == "hardware-vf-scan" else 40)
+            command.add_argument("--margin-mhz", type=int, default=30 if name == "hardware-vf-scan" else 50)
+        if name == "hardware-vf-scan":
+            command.add_argument("--min-mv", type=float, default=700)
+            command.add_argument("--max-mv", dest="max_mv_scan", type=float,
+                                 help="Highest bin to lock (default: measured stock loaded peak)")
+            command.add_argument("--voltage-points", type=int, default=8)
+            command.add_argument("--voltages", type=float, nargs="+", help="Explicit voltages; nearest driver bins")
+            command.add_argument("--offset-min-mhz", type=int, default=-150)
+            command.add_argument("--offset-max-mhz", type=int, default=150)
+            command.add_argument("--screen-seconds", type=int, default=30)
+            command.add_argument("--confirm-seconds", type=int, default=120)
+        if name == "hardware-vram-scan":
+            command.add_argument("--memory-max-mhz", type=int, required=True,
+                                 help="Explicit authorization, NVAPI P0 MHz (see docs for units)")
+            command.add_argument("--memory-min-mhz", type=int, default=0)
+            command.add_argument("--memory-step-mhz", type=int, default=50)
+            command.add_argument("--screen-seconds", type=int, default=60)
+            command.add_argument("--soak-minutes", type=int, default=20)
+            command.add_argument("--regression-pct", type=float, default=1.5)
+        if name == "hardware-validate-profile":
+            command.add_argument("--profile", type=Path, required=True)
+            command.add_argument("--seconds", type=int, default=180)
+            command.add_argument("--soak-minutes", type=int, default=20)
         if name == "hardware-trial":
-            supervised.add_argument("--domain", choices=("core", "memory"), default="core")
-            supervised.add_argument("--offset-mhz", type=int, default=0)
-        if name == "hardware-scan":
-            supervised.add_argument("--joint-trials", type=int, default=2)
-            supervised.add_argument("--resume", metavar="ID")
+            command.add_argument("--domain", choices=("core", "memory"), default="core")
+            command.add_argument("--offset-mhz", type=int, default=0)
+            command.add_argument("--seconds", type=int, default=30)
+            command.add_argument("--workloads", nargs="+", default=["cuda"], choices=sorted(WORKLOADS))
     return root
 
 
@@ -96,6 +168,18 @@ def simulate(args, journal):
     print(f"SIMULATED experiment {run_id} completed")
 
 
+HARDWARE = {
+    "hardware-integration-test": "integration_test", "hardware-vf-scan": "vf_scan",
+    "hardware-vram-scan": "vram_scan", "hardware-validate-profile": "validate", "hardware-trial": "single_trial",
+    "hardware-recover": "recover_command", "hardware-memory-units": "memory_units",
+}
+TOOLS = {
+    "doctor": ("native", "doctor"), "estimate": ("campaigns", "estimate_command"),
+    "benchmark": ("benchmark", "command"), "hardware-report": ("hwreport", "command"),
+    "import-3dmark": ("history", "import_3dmark_command"),
+}
+
+
 def stop(_signum, _frame):
     raise KeyboardInterrupt
 
@@ -104,17 +188,21 @@ def main(argv=None):
     args = parser().parse_args(argv)
     try:
         if args.command == "hardware-check":
+            from .native import resolve_tools
             from .nvoc import hardware_check
 
+            args.nvoc = args.nvoc or resolve_tools()[0]
             hardware_check(args)
             return 0
-        if args.command in ("hardware-trial", "hardware-recover", "hardware-scan"):
-            from .hardware import hardware_recover, hardware_scan, hardware_trial
+        if args.command in HARDWARE:
+            from . import campaigns
 
             signal.signal(signal.SIGTERM, stop)
-            action = {"hardware-trial": hardware_trial, "hardware-recover": hardware_recover,
-                      "hardware-scan": hardware_scan}[args.command]
-            action(args)
+            getattr(campaigns, HARDWARE[args.command])(args)
+            return 0
+        if args.command in TOOLS:
+            module, function = TOOLS[args.command]
+            getattr(import_module(f"oc_optimize.{module}"), function)(args)
             return 0
         if args.command == "dashboard":
             from .dashboard import serve

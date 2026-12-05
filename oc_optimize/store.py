@@ -154,24 +154,6 @@ class Journal:
         ]
 
     def hardware_trials(self, limit=30):
-        if not self.db.execute(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='hardware_trial'"
-        ).fetchone():
-            return []
-        trials = []
-        for entry in self.db.execute("SELECT record FROM hardware_trial ORDER BY rowid DESC LIMIT ?", (limit,)):
-            row = json.loads(entry["record"])
-            samples = row["candidate_samples"] or row["stock_samples"]
-            trials.append({
-                "id": row["id"],
-                "mode": row["mode"],
-                "offsets_mhz": row["offsets_mhz"],
-                "at": row["created"],
-                "phase": row.get("phase"),
-                "state": row["state"],
-                "peak_core_c": max((s["core_c"] for s in samples if s["core_c"] is not None), default=None),
-                "peak_hotspot_c": max((s["hotspot_c"] for s in samples if s["hotspot_c"] is not None), default=None),
-                "sample_count": len(samples),
-                "fault": row.get("rollback_fault") or row.get("fault"),
-            })
-        return trials
+        from .hwreport import trials
+
+        return trials(self.db, limit)

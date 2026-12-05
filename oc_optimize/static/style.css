@@ -82,3 +82,7 @@ footer { color: var(--muted); font: .73rem var(--mono); padding: 1rem 0 2.2rem; 
   .phases { grid-template-columns: repeat(2, 1fr); }
   .card-heading { align-items: start; flex-direction: column; gap: .45rem; }
 }
+
+.hw-gate { margin: 0 0 .8rem; font-size: .85rem; }
+.hw-gate[data-passed="true"] { color: #c1ed75; }
+.hw-gate[data-passed="false"] { color: #f9ac73; }

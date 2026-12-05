@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from urllib.parse import parse_qs, urlsplit
 
+from .hwreport import summary as hardware_summary
 from .report import snapshot
 from .store import Journal, connect
 
@@ -44,6 +45,7 @@ class Dashboard(BaseHTTPRequestHandler):
                 journal = Journal(connection)
                 data = snapshot(journal, run_id, int(trial_id) if trial_id else None)
                 data["hardware_trials"] = journal.hardware_trials()
+                data["hardware"] = hardware_summary(connection)
             self.send_json(200, data)
         except ValueError as exc:
             self.send_json(400, {"error": str(exc)})

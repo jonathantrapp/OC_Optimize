@@ -85,14 +85,30 @@
       </div>
     </section>
 
-    <section class="card data-card">
-      <div class="card-heading"><div><h2>Supervised hardware trials</h2><p>Windows measurements from this database</p></div></div>
+    <section id="hardware" class="card data-card">
+      <div class="card-heading"><div><h2>Hardware characterization</h2><p>HARDWARE_MEASURED results from supervised Windows trials in this database</p></div></div>
+      <p id="hw-gate" class="hw-gate">No integration test recorded · experimental writes disabled</p>
+      <canvas id="hw-curve-chart" role="img" aria-label="Stock driver curve and hardware-confirmed stable voltage bins"></canvas>
+      <div class="boundary-grid">
+        <div class="table-scroll">
+          <table><caption>V/F bins (locked voltage)</caption><thead><tr><th>Point</th><th>Voltage</th><th>Stock</th><th>Screened</th><th>First fail</th><th>Confirmed</th><th>Coverage</th></tr></thead><tbody id="hw-vf-rows"></tbody></table>
+        </div>
+        <div class="table-scroll">
+          <table><caption id="hw-vram-caption">VRAM probes (NVAPI P0 delta)</caption><thead><tr><th>Offset</th><th>Outcome</th><th>Work rate</th></tr></thead><tbody id="hw-vram-rows"></tbody></table>
+        </div>
+      </div>
       <div class="table-scroll">
-        <table><thead><tr><th>Trial</th><th>Core offset</th><th>Memory offset</th><th>Peak core</th><th>Peak hotspot</th><th>Samples</th><th>Result</th></tr></thead><tbody id="hardware-rows"></tbody></table>
+        <table><caption>Profiles (never applied at startup)</caption><thead><tr><th>Profile</th><th>Tier</th><th>Roles</th><th>Cap</th><th>Cap clock</th><th>Margin</th><th>Memory</th><th>Validation</th></tr></thead><tbody id="hw-profile-rows"></tbody></table>
+      </div>
+      <div class="table-scroll trial-scroll">
+        <table><caption>Hardware trials</caption><thead><tr><th>Trial</th><th>Phase</th><th>Tier</th><th>Knobs</th><th>Peak voltage</th><th>Median clock</th><th>Peak core</th><th>Peak hotspot</th><th>Peak board</th><th>Result</th></tr></thead><tbody id="hardware-rows"></tbody></table>
+      </div>
+      <div class="table-scroll">
+        <table><caption>Watchdog and recovery events</caption><thead><tr><th>Time</th><th>Source</th><th>Trial</th><th>Detail</th></tr></thead><tbody id="hw-event-rows"></tbody></table>
       </div>
     </section>
 
-    <footer>OC Optimize · Simulated profiles require separate hardware validation.</footer>
+    <footer>OC Optimize · Simulated results are not hardware data. Hardware profiles are data files and are never applied at startup.</footer>
   </main>
 </body>
 </html>

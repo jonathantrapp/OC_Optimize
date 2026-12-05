@@ -1,4 +1,9 @@
-"""NVOC CLI interface pinned to the audited tag. No NVIDIA ABI is defined here."""
+"""Adapter for the patched NVOC CLI (interface v3). No NVIDIA ABI is defined here.
+
+Every invocation uses the exact argument shape the guarded native interface
+accepts. Bounds checked here are the campaign's authorization; the native
+executable independently enforces its own outer bounds.
+"""
 
 import json
 import os
@@ -6,19 +11,28 @@ import platform
 import re
 import subprocess
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 from .model import ScanError, finite_number
+from .safety import ControlFailure, Envelope, telemetry_fault
 
 UPSTREAM = "4c05f97576511f59c519953c9205bf9959ffb96b"
-INTERFACE = f"oc-optimize-nvoc/2 {UPSTREAM}"
+INTERFACE = f"oc-optimize-nvoc/3 {UPSTREAM}"
 UUID = re.compile(r"GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 READERS = {
     "get-info", "get-uuid", "get-status", "get-settings", "get-public-vftable",
-    "get-public-gpc-rail-volt-boost", "get-pstate-global-freq-offset",
+    "get-public-gpc-rail-volt-boost", "get-pstate-global-freq-offset", "get-lock-status",
+    "get-boost-locks",
 }
-OFFSETS = {"core": (0, 15, 30), "memory": (0, 100, 200)}
+# Outer bounds of the native interface (MHz). Python authorizations must lie inside.
+NATIVE_CORE_MHZ = (-300, 250)
+NATIVE_MEMORY_MHZ = (-1000, 1500)
+NATIVE_POINT_MHZ = (-600, 250)
+NATIVE_MAX_LOCK_MV = 1100
+CORE_STEP_MHZ = 15
+COMMAND_TIMEOUT_S = 8
 
 
 def utc_now():
@@ -31,6 +45,7 @@ def require_windows():
 
 
 def utc_file(path, value):
+    path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(path.suffix + ".writing")
     with temp.open("w", encoding="utf-8") as handle:
@@ -39,6 +54,46 @@ def utc_file(path, value):
         handle.flush()
         os.fsync(handle.fileno())
     temp.replace(path)
+
+
+@dataclass(frozen=True)
+class Authorization:
+    """Explicit, per-campaign bounds for hardware writes (MHz, NVAPI units)."""
+
+    core_min_mhz: int = 0
+    core_max_mhz: int = 0
+    memory_min_mhz: int = 0
+    memory_max_mhz: int = 0
+    point_min_mhz: int = 0
+    point_max_mhz: int = 0
+    max_lock_mv: int = 0
+
+    def __post_init__(self):
+        for prefix, (low, high) in (("core", NATIVE_CORE_MHZ), ("memory", NATIVE_MEMORY_MHZ),
+                                    ("point", NATIVE_POINT_MHZ)):
+            minimum, maximum = getattr(self, prefix + "_min_mhz"), getattr(self, prefix + "_max_mhz")
+            if type(minimum) is not int or type(maximum) is not int or not low <= minimum <= 0 <= maximum <= high:
+                raise ValueError(f"{prefix} offsets must satisfy {low} <= min <= 0 <= max <= {high} MHz")
+        if type(self.max_lock_mv) is not int or not 0 <= self.max_lock_mv <= NATIVE_MAX_LOCK_MV:
+            raise ValueError(f"Voltage-lock ceiling must be between 0 and {NATIVE_MAX_LOCK_MV} mV")
+
+    def allows(self, kind, value):
+        low, high = {"core": (self.core_min_mhz, self.core_max_mhz),
+                     "memory": (self.memory_min_mhz, self.memory_max_mhz),
+                     "point": (self.point_min_mhz, self.point_max_mhz)}[kind]
+        return type(value) is int and low <= value <= high
+
+
+READ_ONLY = Authorization()
+
+
+@dataclass(frozen=True)
+class VfPoint:
+    index: int
+    voltage_mv: float
+    frequency_mhz: float
+    default_mhz: float
+    delta_mhz: float
 
 
 def parse_envelope(raw, command):
@@ -51,7 +106,48 @@ def parse_envelope(raw, command):
             raise ValueError("unexpected function, backend, selection, or reported driver error")
         return rows[0]["output"]
     except (AttributeError, KeyError, TypeError, ValueError, IndexError) as exc:
-        raise ScanError(f"Invalid NVOC result for {command}: {exc}") from exc
+        raise ControlFailure(f"Invalid NVOC result for {command}: {exc}") from exc
+
+
+def parse_curve(output):
+    """Graphics-domain V/F points exactly as the driver reports them."""
+    points = []
+    for row in output.get("points", []):
+        if row.get("domain") not in (None, "gpc", "Graphics", "graphics"):
+            continue
+        values = [row.get(key) for key in ("index", "voltage_uv", "frequency_khz", "default_frequency_khz", "delta_khz")]
+        if type(values[0]) is not int or not all(type(value) is int for value in values[1:]):
+            raise ControlFailure(f"Malformed V/F point {row}")
+        index, voltage, frequency, default, delta = values
+        points.append(VfPoint(index, voltage / 1000, frequency / 1000, default / 1000, delta / 1000))
+    if not points:
+        raise ControlFailure("NVOC returned no graphics V/F points")
+    if len({point.index for point in points}) != len(points):
+        raise ControlFailure("Duplicate V/F point indices")
+    return sorted(points, key=lambda point: point.index)
+
+
+def _khz_to_mhz(value):
+    return value / 1000 if finite_number(value) and value > 0 else None
+
+
+def voltage_lock_mv(locks):
+    """Return the active voltage-lock target in mV, None when unlocked.
+
+    ``locks`` is the get-status ``vfp_locks`` map of active entries.
+    """
+    if not isinstance(locks, dict):
+        raise ControlFailure("Lock table is unreadable")
+    found = None
+    for key, entry in locks.items():
+        value = entry.get("lock_value") if isinstance(entry, dict) else None
+        if isinstance(value, dict) and "Voltage" in value:
+            if found is not None or type(value["Voltage"]) is not int:
+                raise ControlFailure("Ambiguous voltage lock table")
+            found = value["Voltage"] / 1000
+        elif "Voltage" in str(key):
+            raise ControlFailure("Voltage lock entry without a voltage value")
+    return found
 
 
 def telemetry(status):
@@ -62,63 +158,67 @@ def telemetry(status):
             thermal[key] = value
         elif key is None and sensor.get("target") == "Gpu" and finite_number(value):
             thermal.setdefault(0, value)
+    clocks = status.get("clocks") or {}
+    effective = status.get("effective_clocks") or {}
+    voltage = status.get("voltage")
+    locks = status.get("vfp_locks")
     return {
         "at": utc_now(),
         "core_c": thermal.get(0),
         "hotspot_c": thermal.get(1),
         "power_draw_w": status.get("power_draw_w"),
         "power_limit_w": status.get("power_limit_w"),
-        "voltage_uv": status.get("voltage"),
-        "clock_khz": status.get("clocks", {}).get("Graphics"),
-        "memory_clock_khz": status.get("clocks", {}).get("Memory"),
+        "voltage_mv": voltage / 1000 if type(voltage) is int and voltage > 0 else None,
+        # The effective (actually running) clock only: the target clock in
+        # ``clocks`` is what the driver asks for, not what the silicon runs.
+        "clock_mhz": _khz_to_mhz(effective.get("Graphics")),
+        "memory_clock_mhz": _khz_to_mhz(effective.get("Memory")) or _khz_to_mhz(clocks.get("Memory")),
+        "target_clock_mhz": _khz_to_mhz(clocks.get("Graphics")),
         "pstate": status.get("pstate"),
+        "performance_decrease": status.get("performance_decrease"),
+        "locks": locks if isinstance(locks, dict) else None,
     }
 
 
-def telemetry_fault(sample, require_hotspot=False, board_w=220, core_c=80, hotspot_c=95):
-    for key in ("core_c", "power_limit_w", "power_draw_w"):
-        if not finite_number(sample.get(key)):
-            return f"Required telemetry missing: {key}"
-    hotspot = sample.get("hotspot_c")
-    if hotspot is None and require_hotspot:
-        return "Hotspot sensor disappeared during the trial"
-    if not 0 < sample["power_limit_w"] <= board_w or not 0 <= sample["power_draw_w"] <= board_w:
-        return f"Board power limit or draw outside {board_w} W envelope"
-    if not 0 < sample["core_c"] < core_c:
-        return f"Core reached the {core_c} °C stop threshold"
-    if hotspot is not None and (not finite_number(hotspot) or not 0 < hotspot < hotspot_c):
-        return f"Hotspot reached the {hotspot_c} °C stop threshold"
-    return None
-
-
 class Nvoc:
-    def __init__(self, binary, gpu, *, supervised=False):
+    def __init__(self, binary, gpu, *, supervised=False, authorization=READ_ONLY, prefix=()):
+        # ``prefix`` lets test harnesses run an emulated CLI through an
+        # interpreter. It is not reachable from the command line.
         if not UUID.fullmatch(gpu):
             raise ValueError("Supply one exact GPU UUID, including the GPU- prefix")
         self.binary = Path(binary).resolve(strict=True)
         self.gpu = "GPU-" + gpu[4:].lower()
+        self.prefix = tuple(prefix)
         self.supervised = supervised
+        self.authorization = authorization if supervised else READ_ONLY
         self.env = {key: value for key, value in os.environ.items()
                     if key.upper() not in {"NVOC_NVAPI_PATH", "NVOC_NVML_PATH"}}
         self.env["OC_OPTIMIZE_GUARDED"] = "supervised" if supervised else "read-only"
         if self._run("--oc-optimize-interface").strip() != INTERFACE:
-            raise ScanError("The NVOC executable lacks the pinned OC Optimize interface patch")
+            raise ScanError("The NVOC executable lacks the pinned OC Optimize v3 interface patch")
 
     def _run(self, *args):
         try:
             result = subprocess.run(
-                [str(self.binary), *args], capture_output=True, encoding="utf-8", errors="replace",
-                timeout=5, check=False, env=self.env,
+                [*self.prefix, str(self.binary), *args], capture_output=True, encoding="utf-8", errors="replace",
+                timeout=COMMAND_TIMEOUT_S, check=False, env=self.env,
             )
         except subprocess.TimeoutExpired as exc:
-            raise ScanError(f"NVOC watchdog timeout for {args[-1]}") from exc
+            raise ControlFailure(f"NVOC watchdog timeout for {args[-1]}") from exc
+        except OSError as exc:
+            raise ControlFailure(f"NVOC could not be started: {exc}") from exc
         if result.returncode:
-            raise ScanError(f"NVOC command failed ({result.returncode}): {result.stderr.strip()[:350]}")
+            raise ControlFailure(f"NVOC command failed ({result.returncode}): {result.stderr.strip()[:350]}")
         return result.stdout
 
     def _invoke(self, command, *args):
         output = self._run("--nvapi", "--gpu", self.gpu, "--output", "json", "--no-color", command, *args)
         return parse_envelope(output, command)
+
+    def _write(self, command, *args):
+        if not self.supervised:
+            raise ControlFailure("Hardware writes require a supervised session")
+        return self._invoke(command, *args)
 
     def read(self, command, *args):
         if command not in READERS:
@@ -129,25 +229,72 @@ class Nvoc:
         uuid = self.read("get-uuid")
         info = self.read("get-info")
         if not isinstance(uuid, str) or uuid.casefold() != self.gpu.casefold():
-            raise ScanError("NVOC readback UUID differs from the selected GPU")
+            raise ControlFailure("NVOC readback UUID differs from the selected GPU")
         return info
 
-    def verify_offsets(self, core, memory):
-        offsets = {}
-        for domain, expected in (("core", core), ("memory", memory)):
+    def status(self):
+        return telemetry(self.read("get-status"))
+
+    def curve(self):
+        return parse_curve(self.read("get-public-vftable", "--domain", "gpc"))
+
+    def offsets(self):
+        result = {}
+        for domain in ("core", "memory"):
             values = self.read("get-pstate-global-freq-offset", "--domain", domain, "--pstate", "P0")
             returned = values.get("offset_khz")
-            if values.get("pstate") != "P0" or type(returned) is not int or returned != expected * 1000:
-                raise ScanError(f"NVAPI P0 {domain} offset readback was {returned} kHz, expected {expected * 1000}")
-            offsets[domain] = returned
-        return offsets
+            if values.get("pstate") != "P0" or type(returned) is not int or returned % 1000:
+                raise ControlFailure(f"Unreadable NVAPI P0 {domain} offset: {values}")
+            result[domain] = returned // 1000
+        return result
+
+    def verify_offsets(self, core, memory):
+        actual = self.offsets()
+        if actual != {"core": core, "memory": memory}:
+            raise ControlFailure(f"NVAPI P0 offset readback {actual} differs from core {core}, memory {memory}")
+        return {key: value * 1000 for key, value in actual.items()}
 
     def set_offset(self, domain, value):
-        if not self.supervised or domain not in OFFSETS or type(value) is not int or value not in OFFSETS[domain]:
-            raise ScanError("Offset is outside the supervised hardware trial envelope")
-        result = self._invoke("set-pstate-global-freq-offset", "--domain", domain, "--pstate", "P0", str(value))
+        if domain not in ("core", "memory") or not (value == 0 or self.authorization.allows(domain, value)):
+            raise ControlFailure(f"{domain} offset {value} MHz is outside the authorized envelope")
+        result = self._write("set-pstate-global-freq-offset", "--domain", domain, "--pstate", "P0", str(value))
         if result.get("applied") is not True or result.get("offset_mhz") != value:
-            raise ScanError(f"NVOC did not acknowledge the {domain} offset write")
+            raise ControlFailure(f"NVOC did not acknowledge the {domain} offset write")
+
+    def set_point_offset(self, point, mhz, curve=None):
+        curve = curve or self.curve()
+        if type(point) is not int or point not in {p.index for p in curve}:
+            raise ControlFailure(f"V/F point {point} is not in the graphics segment")
+        if not (mhz == 0 or self.authorization.allows("point", mhz)):
+            raise ControlFailure(f"V/F point offset {mhz} MHz is outside the authorized envelope")
+        result = self._write("set-public-vftable-point-offset", str(point), str(mhz))
+        if result.get("applied") is not True or result.get("point") != point or result.get("delta_mhz") != mhz:
+            raise ControlFailure("NVOC did not acknowledge the V/F point write")
+
+    def reset_curve(self):
+        if self._write("reset-public-vftable-offset").get("applied") is not True:
+            raise ControlFailure("NVOC did not acknowledge the V/F reset")
+
+    def lock_point(self, point, curve=None):
+        curve = curve or self.curve()
+        match = next((p for p in curve if p.index == point), None)
+        if match is None:
+            raise ControlFailure(f"V/F point {point} is not in the graphics segment")
+        if not 0 < match.voltage_mv <= self.authorization.max_lock_mv:
+            raise ControlFailure(f"Locking {match.voltage_mv} mV exceeds the authorized {self.authorization.max_lock_mv} mV")
+        if self._write("set-gpc-volt-lock", str(point)).get("applied") is not True:
+            raise ControlFailure("NVOC did not acknowledge the voltage-point lock")
+
+    def unlock(self):
+        if self._write("reset-public-vftable-gpc-lock").get("applied") is not True:
+            raise ControlFailure("NVOC did not acknowledge the voltage-lock reset")
+
+    def lock_mv(self):
+        return voltage_lock_mv(self.read("get-status").get("vfp_locks"))
+
+
+def curve_deltas(curve):
+    return {point.index: point.delta_mhz for point in curve if point.delta_mhz}
 
 
 def hardware_check(args):
@@ -162,19 +309,18 @@ def hardware_check(args):
         "voltage_boost": driver.read("get-public-gpc-rail-volt-boost"),
     }
     fault = None
+    envelope = Envelope()
     try:
         evidence["pstate_offsets_khz"] = driver.verify_offsets(args.expect_core_mhz, args.expect_memory_mhz)
         if evidence["voltage_boost"].get("voltage_boost_percent") != 0:
-            raise ScanError("Zero voltage boost could not be verified")
-        if not evidence["curve"].get("points"):
-            raise ScanError("NVOC returned no public voltage-frequency points")
+            raise ControlFailure("Zero voltage boost could not be verified")
+        evidence["gpc_points"] = [point.__dict__ for point in parse_curve(evidence["curve"])]
         for index in range(args.samples):
-            raw = driver.read("get-status")
-            sample = telemetry(raw)
+            sample = driver.status()
             evidence["samples"].append(sample)
-            fault = telemetry_fault(sample, any(r.get("hotspot_c") is not None for r in evidence["samples"]))
-            if fault:
-                raise ScanError(fault)
+            hotspot_seen = any(r.get("hotspot_c") is not None for r in evidence["samples"])
+            if fault := telemetry_fault(sample, envelope, require_hotspot=hotspot_seen):
+                raise ControlFailure(fault)
             if index + 1 < args.samples:
                 time.sleep(args.interval_s)
         driver.verify_offsets(args.expect_core_mhz, args.expect_memory_mhz)
@@ -184,4 +330,4 @@ def hardware_check(args):
     finally:
         evidence["fault"] = fault
         utc_file(args.out, evidence)
-    print(f"HARDWARE_READBACK evidence saved to {args.out.resolve()}")
+    print(f"HARDWARE_READBACK evidence saved to {Path(args.out).resolve()}")

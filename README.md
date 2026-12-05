@@ -1,42 +1,64 @@
 # OC Optimize
 
-OC Optimize is an experiment runner and dashboard based on [NVOC v0.3.1-alpha.1](https://github.com/Skyworks-Neo/nvoc/tree/v0.3.1-alpha.1). The target is a Windows 11 x64 RTX 3070 Founders Edition with a GA104 GPU, Samsung 8 GB GDDR6 and NVIDIA driver 617.42.
+OC Optimize characterizes and tunes an NVIDIA GPU's voltage/frequency (V/F) curve and memory clock under supervision, built on a guarded build of [NVOC v0.3.1-alpha.1](https://github.com/Skyworks-Neo/nvoc/tree/v0.3.1-alpha.1). The target is a Windows 11 x64 RTX 3070 Founders Edition (GA104, Samsung 8 GB GDDR6) on NVIDIA driver 617.42.
 
-## Run the simulator
+> **Status.** The hardware paths are implemented and tested end to end against a test-only GPU emulator and with fault injection. **No physical GPU has been tested with this version yet.** Treat your first run as integration validation, using the [supervised Windows procedure](docs/windows-validation.md). Every hardware result in the app is labelled `HARDWARE_MEASURED`. Simulator output is labelled `SIMULATED`.
 
-Use Python 3.11 or newer. The simulator and dashboard use the Python standard library.
+## What it does on hardware
 
-```text
-git clone https://github.com/jonathantrapp/OC_Optimize.git
-cd OC_Optimize
-python -m oc_optimize simulate
-python -m oc_optimize report --out out
-python -m oc_optimize dashboard
+| Stage | Command | Writes |
+|---|---|---|
+| Installation check | `doctor` | none |
+| Stock readback | `hardware-check` | none |
+| **Integration test (gate)** | `hardware-integration-test --supervised` | small negative offsets, one ~800 mV lock, watchdog and recovery drills |
+| Runtime and trial estimate | `estimate` | none |
+| Per-voltage V/F characterization | `hardware-vf-scan --supervised` | one point offset plus a voltage lock on that point |
+| VRAM characterization | `hardware-vram-scan --supervised --memory-max-mhz N` | P0 memory offset, up to N |
+| Daily-use validation of a profile | `hardware-validate-profile --supervised --profile F` | the whole profile curve, with no lock |
+| Interrupted-trial recovery | `hardware-recover --supervised` | zeros only |
+| Reports | `hardware-report`, `dashboard` | none |
+
+- Experimental writes stay disabled until `hardware-integration-test` passes. A pass only counts for the same GPU UUID, driver version and native binaries (SHA-256), and only for 30 days.
+- Voltage bins come from the installed driver's V/F table. Each tested bin is locked with `set-gpc-volt-lock`. Every trial verifies the measured voltage and the effective clock against the target.
+- Locks never go above the stock loaded peak voltage measured during the integration test. Voltage boost stays at 0 %. The power limit must read back at the factory 220 W. Temperature limits default to 78 °C core and 93 °C hotspot. The patched NVOC refuses every power, thermal, boost, overvolt, kernel and firmware command.
+- An independent watchdog process (its own NVOC connection and journal handle) rolls the card back to stock if the controller stops heartbeating, the deadline passes, telemetry becomes invalid or a limit is crossed.
+- Failures are classified. An unstable candidate or a recovered driver reset is followed by verified stock rollback and a clean stock baseline before testing continues. Invalid telemetry, failed readback and unverifiable rollback stop the campaign. Anything unverified is left `pending` until `hardware-recover` succeeds.
+- Profiles are data files (`.json` plus an NVOC curve `.csv`). They are never applied at startup, and there is no persistent-apply command. Tiers: `screening` → `extended` (multi-workload confirmation at the locked voltage) → `daily-candidate` (whole curve passed CUDA, Vulkan, mixed, load transitions, VRAM and a heat soak).
+- The app never changes TDR settings and never deliberately triggers a crash.
+
+## Install (Windows)
+
+Download a release and verify it, with no toolchain needed. The native bundle includes `nvoc-cli.exe`, the CUDA+Vulkan stressor, the NVRTC runtime DLLs and a hash manifest.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Version <release-tag>   # or -Archive <zip> -Sha256 <hash>
+oc-optimize.cmd doctor
 ```
 
-Open [the local dashboard](http://127.0.0.1:3000/) after starting it. Keep it open in a second terminal while a scan is running to see live progress. The report includes voltage-frequency CSV, raw sample JSON, characterization Markdown and JSON profiles. All simulated artifacts carry simulation provenance and the profiles are data files with no apply action.
+To build it yourself, run `scripts\build-native.ps1`. It installs the pinned Rust toolchain, verifies the upstream commit and submodule, applies `patches/nvoc-guarded-interface.patch`, runs the Rust tests and downloads the hash-pinned NVRTC wheel. CI builds the same bundle on `windows-latest` (`.github/workflows/ci.yml`). The Linux build and cross-build script is `scripts/build-native.sh`.
+
+## Simulator, benchmark and dashboard (any OS)
+
+Python 3.11+ standard library only.
 
 ```text
-python -m oc_optimize --db experiments.sqlite3 simulate --seed 3070 --joint-trials 28
-python -m oc_optimize --db experiments.sqlite3 simulate --resume EXPERIMENT_ID
-python -m oc_optimize --db experiments.sqlite3 report --id EXPERIMENT_ID --out out/run
+python -m oc_optimize simulate
+python -m oc_optimize report --out out
+python -m oc_optimize benchmark --out out/benchmark      # GP vs random / grid / adaptive, measured
+python -m oc_optimize estimate --voltage-points 8 --memory-max-mhz 1000
+python -m oc_optimize dashboard                           # http://127.0.0.1:3000/
 python -m unittest discover -s tests -v
 ```
 
-Simulation limits can be tightened with `--board-w`, `--core-c`, `--hotspot-c`, `--voltage-mv`, `--max-core-mhz` and `--max-memory-mhz`. The operating defaults are 220 W, 80 °C core, 95 °C hotspot when available and zero additional voltage boost. The 1,050 mV maximum is a simulator grid bound. There is no firmware change, kernel power-limit bypass or startup profile application.
+The benchmark compares search strategies on synthetic silicon families, seeds and noise levels. It reports measured regret, experiments to reach the optimum, the share of unstable experiments, Pareto hypervolume and noise robustness. In the default configuration, adaptive bracketing (the method the hardware V/F scan uses) had the lowest performance regret. The Gaussian process ran the fewest unstable experiments. Run it yourself rather than relying on this summary.
 
-## Supervised Windows validation
-
-Start with read-only inspection and a stock CUDA workload from the pinned NVOC build. One-off clock trials and a bounded hardware campaign require explicit supervision. They use driver-reported P0 offsets with a maximum of +30 MHz core and +200 MHz memory in NVAPI clock units. The campaign leaves the factory voltage-policy and thermal-policy settings in place and monitors workload temperature at 78 °C core and 93 °C hotspot when available.
-
-The Windows interface was developed with mocks. Treat the first run as integration validation. Driver support, full-load stability and performance on this physical card remain to be measured. [Windows validation runbook](docs/windows-validation.md)
-
-## Import benchmark history
+## Benchmark evidence
 
 ```text
 python -m oc_optimize import-history C:/benchmarks/steel-nomad.csv
+python -m oc_optimize import-3dmark result.xml --configuration cap-900mV --benchmark "Steel Nomad"
 ```
 
-The CSV uses the header in [examples/benchmark-history-template.csv](examples/benchmark-history-template.csv). Use `historical-reported` for secondary records and `hardware-measured` for measurements you made on the hardware. Optional values can be left blank. Scores require a benchmark name and configuration. Imports are transactional and exact duplicates are skipped. Historical and hardware evidence are excluded from simulation training.
+3DMark XML imports are stored as `hardware-measured` history with the file's SHA-256. The 3DMark export schema isn't published. The importer takes a numeric element whose tag contains "score", and when there is more than one it requires `--score-tag`.
 
-[Architecture and data formats](docs/architecture.md) · [NVOC source audit](docs/upstream-audit.md)
+[Supervised Windows validation](docs/windows-validation.md) · [Architecture, units and data formats](docs/architecture.md) · [NVOC source audit and patch](docs/upstream-audit.md)
