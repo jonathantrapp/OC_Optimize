@@ -84,5 +84,8 @@ footer { color: var(--muted); font: .73rem var(--mono); padding: 1rem 0 2.2rem; 
 }
 
 .hw-gate { margin: 0 0 .8rem; font-size: .85rem; }
+.hw-mode { margin: 0 0 .4rem; font-size: .85rem; font-weight: 600; }
+.hw-mode[data-mode="HARDWARE_MEASURED"] { color: #c1ed75; }
+.hw-mode[data-mode="EMULATED"], .hw-mode[data-mode="MIXED"] { color: #f9ac73; }
 .hw-gate[data-passed="true"] { color: #c1ed75; }
 .hw-gate[data-passed="false"] { color: #f9ac73; }

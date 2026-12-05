@@ -2,7 +2,7 @@
 
 OC Optimize characterizes and tunes an NVIDIA GPU's voltage/frequency (V/F) curve and memory clock under supervision, built on a guarded build of [NVOC v0.3.1-alpha.1](https://github.com/Skyworks-Neo/nvoc/tree/v0.3.1-alpha.1). The target is a Windows 11 x64 RTX 3070 Founders Edition (GA104, Samsung 8 GB GDDR6) on NVIDIA driver 617.42.
 
-> **Status.** The hardware paths are implemented and tested end to end against a test-only GPU emulator and with fault injection. **No physical GPU has been tested with this version yet.** Treat your first run as integration validation, using the [supervised Windows procedure](docs/windows-validation.md). Every hardware result in the app is labelled `HARDWARE_MEASURED`. Simulator output is labelled `SIMULATED`.
+> **Status.** The hardware paths are implemented and tested end to end against a test-only GPU emulator and with fault injection. **No physical GPU has been tested with this version yet.** Treat your first run as integration validation, using the [supervised Windows procedure](docs/windows-validation.md). Results from a GPU are labelled `HARDWARE_MEASURED`; results from the test-only GPU emulator are labelled `EMULATED`; simulator output is labelled `SIMULATED`.
 
 ## What it does on hardware
 
@@ -21,7 +21,7 @@ OC Optimize characterizes and tunes an NVIDIA GPU's voltage/frequency (V/F) curv
 - Experimental writes stay disabled until `hardware-integration-test` passes. A pass only counts for the same GPU UUID, driver version and native binaries (SHA-256), and only for 30 days.
 - Voltage bins come from the installed driver's V/F table. Each tested bin is locked with `set-gpc-volt-lock`. Every trial verifies the measured voltage and the effective clock against the target.
 - Locks never go above the stock loaded peak voltage measured during the integration test. Voltage boost stays at 0 %. The power limit must read back at the factory 220 W. Temperature limits default to 78 °C core and 93 °C hotspot. The patched NVOC refuses every power, thermal, boost, overvolt, kernel and firmware command.
-- An independent watchdog process (its own NVOC connection and journal handle) rolls the card back to stock if the controller stops heartbeating, the deadline passes, telemetry becomes invalid or a limit is crossed.
+- An independent watchdog process (its own NVOC connection and journal handle) rolls the card back to stock if the controller stops heartbeating, the deadline passes, telemetry becomes invalid or a limit is crossed. It first latches a per-GPU emergency stop: every native write takes a per-GPU interprocess write lock and re-checks the latch, so no experimental write can follow a watchdog rollback. Only `hardware-recover` clears it. `self-test` checks this without a GPU.
 - Failures are classified. An unstable candidate or a recovered driver reset is followed by verified stock rollback and a clean stock baseline before testing continues. Invalid telemetry, failed readback and unverifiable rollback stop the campaign. Anything unverified is left `pending` until `hardware-recover` succeeds.
 - Profiles are data files (`.json` plus an NVOC curve `.csv`). They are never applied at startup, and there is no persistent-apply command. Tiers: `screening` → `extended` (multi-workload confirmation at the locked voltage) → `daily-candidate` (whole curve passed CUDA, Vulkan, mixed, load transitions, VRAM and a heat soak).
 - The app never changes TDR settings and never deliberately triggers a crash.

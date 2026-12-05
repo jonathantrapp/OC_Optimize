@@ -10,10 +10,14 @@ While a trial is armed it:
 * expects a controller heartbeat and a trial deadline;
 * treats a lost controller (pipe closed, process killed) as a trip.
 
-On a trip it terminates the stressor, returns every writable knob to stock,
-verifies stock by readback, journals the event and tells the controller. If
-stock cannot be verified it journals an unrecoverable event; the controller
-then refuses further experiments until ``hardware-recover`` succeeds.
+On a trip it first latches the per-GPU emergency stop (``arbiter.py``), then
+terminates the stressor, takes the per-GPU write lock (waiting for an
+in-flight native write to finish), returns every writable knob to stock and
+verifies stock by readback while still holding the lock, journals the event
+and tells the controller. Because every writer checks the latch after taking
+the write lock, no experimental write can follow the rollback. The watchdog
+itself stays tripped: a later ``arm`` only terminates the new stressor. The
+latch persists until ``hardware-recover`` verifies stock.
 """
 
 import os
@@ -23,8 +27,13 @@ import time
 from contextlib import closing
 from multiprocessing import get_context
 
-from .nvoc import Nvoc, curve_deltas, utc_now
+from .arbiter import GpuArbiter, LockTimeout
+from .nvoc import COMMAND_TIMEOUT_S, Nvoc, curve_deltas, utc_now
 from .safety import ControlFailure, Envelope, telemetry_fault
+
+# Long enough for one in-flight native call to finish (each is killed after
+# COMMAND_TIMEOUT_S) plus process start-up.
+ROLLBACK_LOCK_WAIT_S = 2 * COMMAND_TIMEOUT_S + 5
 
 
 def _terminate(pid):
@@ -115,17 +124,58 @@ class WatchdogCore:
 
     def trip(self, kind, reason):
         armed = self.armed or {}
+        arbiter = getattr(self.driver, "arbiter", None)
+        if arbiter is not None:
+            # Latch first: from here on every experimental write is refused.
+            arbiter.latch(f"{kind}: {reason}", armed.get("trial"), source="watchdog")
         _terminate(armed.get("pid"))
-        verified, detail = rollback_and_verify(self.driver)
+        notes = []
+        if arbiter is None:
+            verified, detail = rollback_and_verify(self.driver)
+        else:
+            try:
+                with arbiter.write(ROLLBACK_LOCK_WAIT_S):
+                    verified, detail = rollback_and_verify(self.driver)
+            except LockTimeout:
+                # A controller hung inside a write: roll back anyway, then try
+                # once more under the lock to catch a write that lands late.
+                with arbiter.forced():
+                    rollback_and_verify(self.driver)
+                notes.append("forced rollback: the write lock was not released")
+                try:
+                    with arbiter.write(ROLLBACK_LOCK_WAIT_S):
+                        verified, detail = rollback_and_verify(self.driver)
+                except LockTimeout:
+                    verified, detail = False, "the write lock was never released; stock cannot be guaranteed"
         self.armed = None
+        detail = "; ".join(filter(None, [*notes, detail]))
         return {"kind": kind if verified else "control", "reason": reason, "verified": verified,
                 "detail": detail, "trial": armed.get("trial")}
 
 
-def _serve(pipe, spec, db_path, envelope, factory_limit_w, interval_s, heartbeat_timeout_s, require_hotspot):
+def _driver(spec):
+    if spec.get("selftest"):
+        from .selftest import SelfTestDriver
+
+        return SelfTestDriver(spec["gpu"], lock_dir=spec["lock_dir"], start_offset=30)
     driver = Nvoc(spec["binary"], spec["gpu"], supervised=True, authorization=spec["authorization"],
                   prefix=spec["prefix"])
+    driver.arbiter = GpuArbiter(spec["gpu"], spec["lock_dir"])
+    return driver
+
+
+def _report(pipe, db_path, result):
+    _journal(db_path, result["trial"], f"{result['reason']}; stock verified={result['verified']}; {result['detail']}")
+    try:
+        pipe.send(("tripped", result))
+    except (OSError, EOFError):
+        pass
+
+
+def _serve(pipe, spec, db_path, envelope, factory_limit_w, interval_s, heartbeat_timeout_s, require_hotspot):
+    driver = _driver(spec)
     core = WatchdogCore(driver, Envelope(**envelope), factory_limit_w, heartbeat_timeout_s, require_hotspot)
+    tripped = None
     pipe.send(("ready", os.getpid()))
     while True:
         message = None
@@ -137,28 +187,27 @@ def _serve(pipe, spec, db_path, envelope, factory_limit_w, interval_s, heartbeat
         if message:
             action = message[0]
             if action == "arm":
-                core.arm(*message[1:])
+                if tripped is not None:
+                    # Tripped stays tripped: a stressor started after the trip
+                    # is terminated at once and nothing is re-armed.
+                    _terminate(message[2])
+                    _report(pipe, db_path, {**tripped, "reason": f"already tripped: {tripped['reason']}"})
+                else:
+                    core.arm(*message[1:])
             elif action == "beat":
                 core.beat()
             elif action == "disarm":
                 core.armed = None
-            elif action == "stop":
-                return
-            elif action == "lost":
+            elif action in ("stop", "lost"):
                 if core.armed is not None:
-                    result = core.trip("control", "controller connection lost")
-                    _journal(db_path, result["trial"], f"{result['reason']}; stock verified={result['verified']}; "
-                                                       f"{result['detail']}")
+                    reason = ("controller connection lost" if action == "lost"
+                              else "watchdog stopped while a trial was armed")
+                    _report(pipe, db_path, core.trip("control", reason))
                 return
         trip = core.check()
         if trip:
-            result = core.trip(*trip)
-            _journal(db_path, result["trial"], f"{result['reason']}; stock verified={result['verified']}; "
-                                               f"{result['detail']}")
-            try:
-                pipe.send(("tripped", result))
-            except (OSError, EOFError):
-                return
+            tripped = core.trip(*trip)
+            _report(pipe, db_path, tripped)
 
 
 class HardwareWatchdog:
@@ -169,7 +218,8 @@ class HardwareWatchdog:
         context = get_context("spawn")
         self.pipe, child = context.Pipe()
         spec = {"binary": str(driver.binary), "gpu": driver.gpu, "authorization": driver.authorization,
-                "prefix": driver.prefix}
+                "prefix": driver.prefix, "lock_dir": str(driver.arbiter.folder),
+                "selftest": getattr(driver, "selftest", False)}
         # Not a daemon: it must outlive a controller that is killed.
         self.process = context.Process(
             target=_serve, name="oc-optimize-hardware-watchdog",
@@ -221,7 +271,7 @@ class HardwareWatchdog:
 
     def close(self):
         self._send("stop")
-        self.process.join(10)
+        self.process.join(10 + 2 * ROLLBACK_LOCK_WAIT_S)
         if self.process.is_alive():
             self.process.kill()
             self.process.join(5)

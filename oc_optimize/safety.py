@@ -57,6 +57,12 @@ class ControlFailure(ScanError):
     The campaign stops completely."""
 
 
+class EmergencyStop(ControlFailure):
+    """The per-GPU emergency stop is latched (the hardware watchdog tripped,
+    or the controller lost its watchdog). No experimental write may execute
+    until ``hardware-recover`` verifies stock and clears the latch."""
+
+
 @dataclass(frozen=True)
 class Envelope:
     board_w: int = FACTORY_BOARD_W

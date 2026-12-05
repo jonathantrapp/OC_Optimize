@@ -42,6 +42,9 @@ class VfConfig:
             raise ValueError("Select 1–64 voltage points")
         if not 10 <= self.screen_seconds <= 600 or not self.screen_seconds <= self.confirm_seconds <= 3600:
             raise ValueError("Screening must be 10–600 s and confirmation at least as long, up to 3600 s")
+        if not 1 <= self.max_trials <= 1000:
+            raise ValueError("Use a V/F trial budget of 1–1000")
+        Bracket(self.offset_min_mhz, self.offset_max_mhz, self.step_mhz)  # rejects an empty offset grid
 
 
 def eligible_points(curve, min_mv, max_mv):
@@ -170,29 +173,47 @@ class BudgetExhausted(Exception):
     pass
 
 
-def interpolate(curve_points, results):
-    """Conservative per-point stable offsets for every eligible point.
+def interpolate(curve_points, results, step_mhz=CORE_STEP_MHZ):
+    """Per-point evidence for every eligible point, never crossing a bin that
+    was tested without confirmation.
 
-    Tested bins use their confirmed offset. A point between two tested bins
-    gets the smaller of the two neighbouring confirmed offsets; points outside
-    the tested span, or next to an unconfirmed bin, get no recommendation.
+    ``results`` holds every bin that was characterized, confirmed or not.
+    Each row has ``offset_mhz`` (the stable offset evidence supports, or None)
+    and a ``source``:
+
+    * ``measured``            the bin itself passed extended confirmation;
+    * ``interpolated``        between two tested bins that *both* confirmed:
+                              the smaller of their offsets;
+    * ``tested-unconfirmed``  the bin was tested but not confirmed (failed,
+                              inconclusive, unreachable, budget-limited). No
+                              offset; ``ceiling_offset_mhz`` is 0 (stock), or
+                              lower when it failed at or below stock;
+    * ``untested``            outside the tested span, or next to a tested
+                              bin that did not confirm. Keeps stock.
     """
-    tested = sorted((r for r in results if r.confirmed_offset_mhz is not None), key=lambda r: r.voltage_mv)
+    tested = sorted(results, key=lambda r: r.voltage_mv)
+
+    def confirmed(result):
+        return result.confirmed_offset_mhz is not None
+
     rows = []
     for point in curve_points:
+        row = {"index": point.index, "voltage_mv": point.voltage_mv, "default_mhz": point.default_mhz}
         exact = next((r for r in tested if r.index == point.index), None)
-        if exact:
-            rows.append({"index": point.index, "voltage_mv": point.voltage_mv, "default_mhz": point.default_mhz,
-                         "offset_mhz": exact.confirmed_offset_mhz, "source": "measured"})
+        if exact is not None:
+            if confirmed(exact):
+                rows.append(row | {"offset_mhz": exact.confirmed_offset_mhz, "source": "measured"})
+            else:
+                failed = getattr(exact, "first_failed_offset_mhz", None)
+                ceiling = failed - step_mhz if failed is not None and failed <= 0 else 0
+                rows.append(row | {"offset_mhz": None, "source": "tested-unconfirmed", "ceiling_offset_mhz": ceiling,
+                                   "coverage": getattr(exact, "coverage", None)})
             continue
         below = [r for r in tested if r.voltage_mv < point.voltage_mv]
         above = [r for r in tested if r.voltage_mv > point.voltage_mv]
-        if below and above:
+        if below and above and confirmed(below[-1]) and confirmed(above[0]):
             offset = min(below[-1].confirmed_offset_mhz, above[0].confirmed_offset_mhz)
-            rows.append({"index": point.index, "voltage_mv": point.voltage_mv, "default_mhz": point.default_mhz,
-                         "offset_mhz": offset, "source": "interpolated (smaller neighbour offset)"})
+            rows.append(row | {"offset_mhz": offset, "source": "interpolated"})
         else:
-            rows.append({"index": point.index, "voltage_mv": point.voltage_mv, "default_mhz": point.default_mhz,
-                         "offset_mhz": None, "source": "outside measured span"})
+            rows.append(row | {"offset_mhz": None, "source": "untested"})
     return rows
-

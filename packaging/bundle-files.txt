@@ -1,0 +1,7 @@
+LICENSE
+NOTICE
+README.md
+docs/windows-validation.md
+docs/architecture.md
+docs/upstream-audit.md
+scripts/install.ps1

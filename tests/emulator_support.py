@@ -34,9 +34,12 @@ class Emulator:
         self.state = self.path / "gpu.json"
         gpu.write(self.state, gpu.initial_state(**state))
         self.db = self.path / "hardware.sqlite3"
-        self.saved = {key: os.environ.get(key) for key in ("FAKE_GPU_STATE", "FAKE_TIME_SCALE")}
+        self.saved = {key: os.environ.get(key) for key in ("FAKE_GPU_STATE", "FAKE_TIME_SCALE", "OC_OPTIMIZE_LOCK_DIR")}
         os.environ["FAKE_GPU_STATE"] = str(self.state)
         os.environ["FAKE_TIME_SCALE"] = time_scale
+        # Per-test GPU lock and emergency-stop directory (inherited by the
+        # spawned watchdog process).
+        os.environ["OC_OPTIMIZE_LOCK_DIR"] = str(self.path / "locks")
 
     def close(self):
         for key, value in self.saved.items():

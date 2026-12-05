@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from .arbiter import GpuArbiter
 from .model import ScanError, finite_number
 from .safety import ControlFailure, Envelope, telemetry_fault
 
@@ -194,6 +195,10 @@ class Nvoc:
         self.env = {key: value for key, value in os.environ.items()
                     if key.upper() not in {"NVOC_NVAPI_PATH", "NVOC_NVML_PATH"}}
         self.env["OC_OPTIMIZE_GUARDED"] = "supervised" if supervised else "read-only"
+        # Evidence from an interpreter-run stand-in (the test emulator) is
+        # labelled EMULATED everywhere, never HARDWARE_MEASURED.
+        self.emulated = bool(self.prefix)
+        self._arbiter = None
         if self._run("--oc-optimize-interface").strip() != INTERFACE:
             raise ScanError("The NVOC executable lacks the pinned OC Optimize v3 interface patch")
 
@@ -215,10 +220,25 @@ class Nvoc:
         output = self._run("--nvapi", "--gpu", self.gpu, "--output", "json", "--no-color", command, *args)
         return parse_envelope(output, command)
 
-    def _write(self, command, *args):
+    @property
+    def arbiter(self):
+        """Per-GPU write lock and emergency-stop latch, shared by every
+        process (controller and watchdog) that writes to this GPU."""
+        if self._arbiter is None:
+            self._arbiter = GpuArbiter(self.gpu)
+        return self._arbiter
+
+    @arbiter.setter
+    def arbiter(self, value):
+        self._arbiter = value
+
+    def _write(self, command, *args, experimental):
         if not self.supervised:
             raise ControlFailure("Hardware writes require a supervised session")
-        return self._invoke(command, *args)
+        # The latch is checked while holding the write lock, so a watchdog
+        # rollback can never be followed by an experimental write.
+        with self.arbiter.writing(experimental):
+            return self._invoke(command, *args)
 
     def read(self, command, *args):
         if command not in READERS:
@@ -230,6 +250,8 @@ class Nvoc:
         info = self.read("get-info")
         if not isinstance(uuid, str) or uuid.casefold() != self.gpu.casefold():
             raise ControlFailure("NVOC readback UUID differs from the selected GPU")
+        if isinstance(info, dict) and info.get("emulated") is True:
+            self.emulated = True
         return info
 
     def status(self):
@@ -257,7 +279,8 @@ class Nvoc:
     def set_offset(self, domain, value):
         if domain not in ("core", "memory") or not (value == 0 or self.authorization.allows(domain, value)):
             raise ControlFailure(f"{domain} offset {value} MHz is outside the authorized envelope")
-        result = self._write("set-pstate-global-freq-offset", "--domain", domain, "--pstate", "P0", str(value))
+        result = self._write("set-pstate-global-freq-offset", "--domain", domain, "--pstate", "P0", str(value),
+                             experimental=value != 0)
         if result.get("applied") is not True or result.get("offset_mhz") != value:
             raise ControlFailure(f"NVOC did not acknowledge the {domain} offset write")
 
@@ -267,12 +290,12 @@ class Nvoc:
             raise ControlFailure(f"V/F point {point} is not in the graphics segment")
         if not (mhz == 0 or self.authorization.allows("point", mhz)):
             raise ControlFailure(f"V/F point offset {mhz} MHz is outside the authorized envelope")
-        result = self._write("set-public-vftable-point-offset", str(point), str(mhz))
+        result = self._write("set-public-vftable-point-offset", str(point), str(mhz), experimental=mhz != 0)
         if result.get("applied") is not True or result.get("point") != point or result.get("delta_mhz") != mhz:
             raise ControlFailure("NVOC did not acknowledge the V/F point write")
 
     def reset_curve(self):
-        if self._write("reset-public-vftable-offset").get("applied") is not True:
+        if self._write("reset-public-vftable-offset", experimental=False).get("applied") is not True:
             raise ControlFailure("NVOC did not acknowledge the V/F reset")
 
     def lock_point(self, point, curve=None):
@@ -282,11 +305,11 @@ class Nvoc:
             raise ControlFailure(f"V/F point {point} is not in the graphics segment")
         if not 0 < match.voltage_mv <= self.authorization.max_lock_mv:
             raise ControlFailure(f"Locking {match.voltage_mv} mV exceeds the authorized {self.authorization.max_lock_mv} mV")
-        if self._write("set-gpc-volt-lock", str(point)).get("applied") is not True:
+        if self._write("set-gpc-volt-lock", str(point), experimental=True).get("applied") is not True:
             raise ControlFailure("NVOC did not acknowledge the voltage-point lock")
 
     def unlock(self):
-        if self._write("reset-public-vftable-gpc-lock").get("applied") is not True:
+        if self._write("reset-public-vftable-gpc-lock", experimental=False).get("applied") is not True:
             raise ControlFailure("NVOC did not acknowledge the voltage-lock reset")
 
     def lock_mv(self):

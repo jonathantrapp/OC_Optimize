@@ -86,7 +86,8 @@
     </section>
 
     <section id="hardware" class="card data-card">
-      <div class="card-heading"><div><h2>Hardware characterization</h2><p>HARDWARE_MEASURED results from supervised Windows trials in this database</p></div></div>
+      <div class="card-heading"><div><h2>Hardware characterization</h2><p id="hw-mode-caption">Supervised trials in this database</p></div></div>
+      <p id="hw-mode" class="hw-mode" data-mode="">Evidence: no hardware records</p>
       <p id="hw-gate" class="hw-gate">No integration test recorded · experimental writes disabled</p>
       <canvas id="hw-curve-chart" role="img" aria-label="Stock driver curve and hardware-confirmed stable voltage bins"></canvas>
       <div class="boundary-grid">
@@ -98,10 +99,10 @@
         </div>
       </div>
       <div class="table-scroll">
-        <table><caption>Profiles (never applied at startup)</caption><thead><tr><th>Profile</th><th>Tier</th><th>Roles</th><th>Cap</th><th>Cap clock</th><th>Margin</th><th>Memory</th><th>Validation</th></tr></thead><tbody id="hw-profile-rows"></tbody></table>
+        <table><caption>Profiles (never applied at startup)</caption><thead><tr><th>Profile</th><th>Tier · evidence</th><th>Roles</th><th>Cap</th><th>Cap clock</th><th>Margin</th><th>Memory</th><th>Validation</th></tr></thead><tbody id="hw-profile-rows"></tbody></table>
       </div>
       <div class="table-scroll trial-scroll">
-        <table><caption>Hardware trials</caption><thead><tr><th>Trial</th><th>Phase</th><th>Tier</th><th>Knobs</th><th>Peak voltage</th><th>Median clock</th><th>Peak core</th><th>Peak hotspot</th><th>Peak board</th><th>Result</th></tr></thead><tbody id="hardware-rows"></tbody></table>
+        <table><caption>Hardware trials</caption><thead><tr><th>Trial</th><th>Phase</th><th>Tier</th><th>Knobs</th><th>Peak voltage</th><th>Median clock</th><th>Peak core</th><th>Peak hotspot</th><th>Peak board</th><th>Result</th><th>Evidence</th></tr></thead><tbody id="hardware-rows"></tbody></table>
       </div>
       <div class="table-scroll">
         <table><caption>Watchdog and recovery events</caption><thead><tr><th>Time</th><th>Source</th><th>Trial</th><th>Detail</th></tr></thead><tbody id="hw-event-rows"></tbody></table>

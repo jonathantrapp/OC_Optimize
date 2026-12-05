@@ -42,8 +42,9 @@ def estimate(*, voltage_points=8, offset_min_mhz=-150, offset_max_mhz=150, step_
         "clean_baselines_after_failures": failures * CLEAN_BASELINE_S,
     }
     probes = {"vf_screen_trials": round(vf_probes), "vf_confirm_trials": round(voltage_points * 1.2)}
-    if memory_max_mhz:
-        memory_probes = expected_probes(0, memory_max_mhz, memory_step_mhz, memory_step_mhz)
+    if memory_max_mhz >= memory_step_mhz:
+        # Same grid as the scan: the stock reference is offset 0, probes start one step above it.
+        memory_probes = expected_probes(memory_step_mhz, memory_max_mhz, memory_step_mhz, memory_step_mhz)
         probes["vram_screen_trials"] = round(memory_probes)
         phases["vram_screening"] = memory_probes * (memory_screen_seconds + TRIAL_OVERHEAD_S)
         phases["vram_heat_soak"] = soak_minutes * 60 + 120 + TRIAL_OVERHEAD_S

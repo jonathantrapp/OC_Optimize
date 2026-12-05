@@ -5,7 +5,10 @@ Every experimental write follows the same sequence:
 1. verify identity, stock state, protection planes and start temperature;
 2. journal the pending trial and the attempted write scope *before* writing;
 3. arm the independent hardware watchdog (separate process);
-4. apply, then verify every knob by readback;
+4. apply, then verify every knob by readback. Every native write holds the
+   per-GPU write lock and re-checks the emergency-stop latch (``arbiter.py``);
+   the controller heartbeats and checks the watchdog before and after each
+   write and between readbacks;
 5. run workloads with live telemetry, driver-event and operating-point checks;
 6. restore stock and verify it by readback, whatever happened;
 7. after a recoverable candidate failure, require a clean stock workload
@@ -24,6 +27,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from statistics import median
 
+from . import __version__
 from .model import ScanError
 from .nvoc import UPSTREAM, curve_deltas, utc_now
 from .safety import (
@@ -31,6 +35,7 @@ from .safety import (
     CandidateFailure,
     ControlFailure,
     DriverReset,
+    EmergencyStop,
     Envelope,
     Inconclusive,
     LimitStop,
@@ -49,6 +54,8 @@ CREATE TABLE IF NOT EXISTS hardware_trial (
     record TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS hardware_campaign (id TEXT PRIMARY KEY, config TEXT);
+CREATE TRIGGER IF NOT EXISTS hardware_campaign_immutable BEFORE UPDATE ON hardware_campaign
+BEGIN SELECT RAISE(ABORT, 'campaign configurations are immutable'); END;
 CREATE TABLE IF NOT EXISTS hardware_gate (
     gpu TEXT NOT NULL,
     created TEXT NOT NULL,
@@ -226,10 +233,23 @@ def operating_point(samples, expect):
     }
     if not expect:
         return summary, None
+    # Over-limit readings fail on any single sample, warm-up included: a
+    # median or an in-target fraction must never hide excessive clocks.
+    if "frequency_mhz" in expect:
+        over = [s["clock_mhz"] for s in samples if s["clock_mhz"] > expect["frequency_mhz"] + CLOCK_TOLERANCE_MHZ]
+        if over:
+            return summary, (ControlFailure, f"{len(over)} of {len(samples)} samples ran above the requested "
+                                             f"{expect['frequency_mhz']} MHz (peak {max(over)} MHz)")
+    if "curve" in expect:
+        over = [s for s in samples if (target := curve_target(expect["curve"], s["voltage_mv"])) is not None
+                and s["clock_mhz"] > target + CLOCK_TOLERANCE_MHZ]
+        if over:
+            return summary, (ControlFailure, f"{len(over)} of {len(samples)} samples ran above the applied V/F curve")
     checks = []
     if "voltage_mv" in expect:
-        if summary["peak_voltage_mv"] > expect["voltage_mv"] + 2 * VOLTAGE_TOLERANCE_MV:
-            return summary, (ControlFailure, f"Measured {summary['peak_voltage_mv']} mV exceeds the locked "
+        peak = max(s["voltage_mv"] for s in samples)
+        if peak > expect["voltage_mv"] + 2 * VOLTAGE_TOLERANCE_MV:
+            return summary, (ControlFailure, f"Measured {peak} mV exceeds the locked "
                                              f"{expect['voltage_mv']} mV bin; the lock was not honored")
         checks.append(lambda s: abs(s["voltage_mv"] - expect["voltage_mv"]) <= VOLTAGE_TOLERANCE_MV)
     if "max_voltage_mv" in expect and summary["peak_voltage_mv"] > expect["max_voltage_mv"] + VOLTAGE_TOLERANCE_MV:
@@ -238,11 +258,6 @@ def operating_point(samples, expect):
     if "memory_mhz" in expect:
         checks.append(lambda s: s.get("memory_clock_mhz") is not None
                       and abs(s["memory_clock_mhz"] - expect["memory_mhz"]) <= MEMORY_TOLERANCE_MHZ)
-    if "curve" in expect:
-        over = [s for s in loaded if (target := curve_target(expect["curve"], s["voltage_mv"])) is not None
-                and s["clock_mhz"] > target + CLOCK_TOLERANCE_MHZ]
-        if len(over) > len(loaded) * (1 - IN_TARGET_FRACTION):
-            return summary, (ControlFailure, f"{len(over)} samples ran above the applied V/F curve")
     in_target = [s for s in loaded if all(check(s) for check in checks)]
     summary["in_target_fraction"] = len(in_target) / len(loaded)
     if summary["in_target_fraction"] < IN_TARGET_FRACTION:
@@ -251,9 +266,6 @@ def operating_point(samples, expect):
     if "frequency_mhz" in expect:
         clock = median(s["clock_mhz"] for s in in_target)
         summary["in_target_clock_mhz"] = clock
-        if clock > expect["frequency_mhz"] + CLOCK_TOLERANCE_MHZ:
-            return summary, (ControlFailure, f"Effective clock {clock} MHz exceeds the requested "
-                                             f"{expect['frequency_mhz']} MHz")
         if clock < expect["frequency_mhz"] - CLOCK_TOLERANCE_MHZ:
             limited = [s for s in in_target if s.get("performance_decrease") not in (None, "NONE", [], {}, 0, "")]
             if len(limited) >= len(in_target) / 2:
@@ -338,6 +350,36 @@ class HardwareSession:
         self.sleep = sleep
         self.baseline = None
         self.cooldown_s = 240
+        self.campaign_sha = None
+
+    @property
+    def mode(self):
+        """Evidence label for every record this session writes."""
+        return "EMULATED" if getattr(self.driver, "emulated", False) else "HARDWARE_MEASURED"
+
+    # ----- emergency stop -------------------------------------------------------------------
+    def latched(self):
+        arbiter = getattr(self.driver, "arbiter", None)
+        return arbiter.latched() if arbiter is not None else None
+
+    def latch(self, reason, trial_id=None):
+        arbiter = getattr(self.driver, "arbiter", None)
+        if arbiter is not None:
+            arbiter.latch(reason, trial_id, source="controller")
+        log_event(self.db, trial_id, "controller", f"emergency stop latched: {reason}")
+
+    def guard(self, trial_id=None):
+        """Heartbeat, then stop at once if the watchdog tripped, died, or the
+        emergency stop is latched. Called before and after every write and
+        between readbacks; the write lock and latch check inside every native
+        write are the hard guarantee, this makes the controller stop early."""
+        self.watchdog.heartbeat()
+        if trip := self.watchdog.poll():
+            reason = f"hardware watchdog: {trip.get('reason')}"
+            self.latch(reason, trial_id)
+            raise EmergencyStop(f"Hardware watchdog tripped ({trip.get('reason')}); emergency stop latched")
+        if latch := self.latched():
+            raise EmergencyStop(f"Emergency stop is latched ({latch.get('reason')}); run hardware-recover")
 
     # ----- baseline -------------------------------------------------------------------------
     def pending(self):
@@ -370,6 +412,8 @@ class HardwareSession:
     def trial(self, spec):
         if self.baseline is None:
             raise ControlFailure("Establish the stock baseline first")
+        if latch := self.latched():
+            raise EmergencyStop(f"Emergency stop is latched ({latch.get('reason')}); run hardware-recover")
         if self.pending():
             raise ControlFailure("Recover the pending hardware trial before starting another")
         if verify_target(self.driver.identity(), self.driver_version) != self.baseline.fingerprint:
@@ -377,9 +421,10 @@ class HardwareSession:
         verify_stock(self.driver, self.baseline, self.envelope)
         self.cool_down()
         record = {
-            "id": uuid.uuid4().hex, "mode": "HARDWARE_MEASURED", "created": utc_now(),
+            "id": uuid.uuid4().hex, "mode": self.mode, "created": utc_now(), "app_version": __version__,
             "upstream_commit": UPSTREAM, "uuid": self.driver.gpu, "fingerprint": self.baseline.fingerprint,
-            "campaign": spec.campaign, "phase": spec.phase, "kind": spec.kind,
+            "campaign": spec.campaign, "campaign_sha": self.campaign_sha, "phase": spec.phase, "kind": spec.kind,
+            "authorization": asdict(self.driver.authorization) if hasattr(self.driver, "authorization") else None,
             "knobs": {"core_mhz": spec.core_mhz, "memory_mhz": spec.memory_mhz,
                       "points": {str(k): v for k, v in spec.points.items()}, "lock_point": spec.lock_point},
             "expect": spec.expect, "workloads": list(spec.workloads), "duration_s": spec.seconds,
@@ -392,6 +437,7 @@ class HardwareSession:
         try:
             budget = sum(parse_entry(entry, spec.seconds)[1] + 60 for entry in spec.workloads)
             self.watchdog.arm(record["id"], None, time.monotonic() + 120 + budget)
+            self.guard(record["id"])
             if spec.experimental:
                 self.apply(record, spec)
             for position, entry in enumerate(spec.workloads):
@@ -446,20 +492,18 @@ class HardwareSession:
 
     def apply(self, record, spec):
         curve = self.driver.curve()
-        for point, mhz in sorted(spec.points.items()):
-            if mhz:
-                record["attempted"].append(f"point:{point}")
-                write_record(self.db, record, "pending")
-                self.driver.set_point_offset(point, mhz, curve)
-        for domain, value in (("core", spec.core_mhz), ("memory", spec.memory_mhz)):
-            if value:
-                record["attempted"].append(domain)
-                write_record(self.db, record, "pending")
-                self.driver.set_offset(domain, value)
+        writes = [(f"point:{point}", lambda point=point, mhz=mhz: self.driver.set_point_offset(point, mhz, curve))
+                  for point, mhz in sorted(spec.points.items()) if mhz]
+        writes += [(domain, lambda domain=domain, value=value: self.driver.set_offset(domain, value))
+                   for domain, value in (("core", spec.core_mhz), ("memory", spec.memory_mhz)) if value]
         if spec.lock_point is not None:
-            record["attempted"].append(f"lock:{spec.lock_point}")
+            writes.append((f"lock:{spec.lock_point}", lambda: self.driver.lock_point(spec.lock_point, curve)))
+        for scope, write in writes:
+            self.guard(record["id"])
+            record["attempted"].append(scope)
             write_record(self.db, record, "pending")
-            self.driver.lock_point(spec.lock_point, curve)
+            write()
+        self.guard(record["id"])
         record["readback"] = self.verify_applied(spec, initial=True)
         write_record(self.db, record, "pending")
 
@@ -469,10 +513,13 @@ class HardwareSession:
         recovered driver reset presents itself. Immediately after the writes
         (``initial``) a stock readback means the write itself did not take."""
         curve = self.driver.curve()
+        self.watchdog.heartbeat()
         deltas = curve_deltas(curve)
         wanted = {point: float(mhz) for point, mhz in spec.points.items() if mhz}
         offsets = self.driver.offsets()
+        self.watchdog.heartbeat()
         lock = self.driver.lock_mv()
+        self.watchdog.heartbeat()
         expected_lock = None
         if spec.lock_point is not None:
             expected_lock = next(p.voltage_mv for p in curve if p.index == spec.lock_point)
@@ -487,6 +534,7 @@ class HardwareSession:
         if (lock is None) != (expected_lock is None) or (lock is not None and abs(lock - expected_lock) > .5):
             raise ControlFailure(f"Voltage lock readback {lock} mV differs from {expected_lock} mV")
         settings = self.driver.read("get-settings")
+        self.guard()
         plane = protection_plane(settings)
         for key in ("voltage_boost", "sensor_limits", "power_limits", "overvolt"):
             if plane[key] != self.baseline.protection[key]:
@@ -501,7 +549,7 @@ class HardwareSession:
             sample["workload"] = "idle"
             record["samples"].append(sample)
             raise_for_telemetry(sample, self.envelope, factory_limit_w=self.baseline.factory_limit_w)
-            self.watchdog.heartbeat()
+            self.guard(record["id"])
             self.sleep(SAMPLE_INTERVAL_S)
         if spec.experimental:
             self.verify_applied(spec)
@@ -516,16 +564,18 @@ class HardwareSession:
             deadline = time.monotonic() + seconds + 45
             started = time.monotonic()
             with (temp / "stdout.log").open("wb") as log:
+                self.guard(record["id"])
                 process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, cwd=temp,
                                            env={**os.environ, **workload.env})
-                self.watchdog.arm(record["id"], process.pid, deadline + 30)
                 try:
+                    # Arm with the pid, then re-check: a trip between process
+                    # creation and arming must still stop this stressor.
+                    self.watchdog.arm(record["id"], process.pid, deadline + 30)
+                    self.guard(record["id"])
                     while process.poll() is None:
                         if time.monotonic() >= deadline:
                             raise CandidateFailure("Workload hung past its deadline")
-                        if trip := self.watchdog.poll():
-                            raise (LimitStop if trip["kind"] == "limit" else ControlFailure)(
-                                f"Hardware watchdog: {trip['reason']}")
+                        self.guard(record["id"])
                         sample = self.sample(cursor)
                         sample["workload"] = workload.name
                         sample["t"] = round(time.monotonic() - started, 2)
@@ -536,7 +586,6 @@ class HardwareSession:
                         raise_for_telemetry(sample, self.envelope, factory_limit_w=self.baseline.factory_limit_w,
                                             require_hotspot=self.baseline.idle.get("hotspot_c") is not None,
                                             require_memory=bool(spec.memory_mhz))
-                        self.watchdog.heartbeat()
                         self.sleep(SAMPLE_INTERVAL_S)
                 finally:
                     if process.poll() is None:
@@ -561,6 +610,7 @@ class HardwareSession:
             return self.driver.status()
         except ControlFailure:
             for _ in range(10):
+                self.watchdog.heartbeat()  # the controller is alive and handling it
                 self.sleep(1.5)
                 try:
                     self.driver.status()
@@ -612,23 +662,55 @@ class HardwareSession:
             raise ControlFailure(f"Stock baseline failed after a candidate failure: {exc}") from exc
 
 
+def final_rollback(db, driver, envelope=None):
+    """End of every supervised command: verify stock; if anything is left,
+    zero it and verify again. Returns None, or the reason stock could not be
+    verified (the emergency stop is then latched)."""
+    try:
+        verify_stock(driver, envelope=envelope)
+        return None
+    except ScanError as first:
+        warnings = restore_all(driver)
+        try:
+            verify_stock(driver, envelope=envelope)
+        except ScanError as exc:
+            reason = f"final rollback unverified: {exc}"
+            arbiter = getattr(driver, "arbiter", None)
+            if arbiter is not None:
+                arbiter.latch(reason, None, source="controller")
+            log_event(db, None, "controller", reason + (f" ({'; '.join(warnings)})" if warnings else ""))
+            return reason
+        log_event(db, None, "controller", f"final rollback restored stock: {first}")
+        return None
+
+
 def recover(db, driver, driver_version=EXPECTED_DRIVER, envelope=None):
-    """Zero every writable knob for the newest pending trial and verify stock."""
+    """Zero every writable knob, verify stock by readback, then mark the
+    newest pending trial recovered and clear a latched emergency stop."""
     row = db.execute(
         "SELECT record FROM hardware_trial WHERE state='pending' AND gpu=? ORDER BY rowid DESC LIMIT 1",
         (driver.gpu.casefold(),),
     ).fetchone()
-    if not row:
-        raise ScanError("No pending hardware trial for this UUID and database")
-    record = json.loads(row["record"])
-    if verify_target(driver.identity(), driver_version) != record["fingerprint"]:
+    arbiter = getattr(driver, "arbiter", None)
+    latch = arbiter.latched() if arbiter is not None else None
+    if not row and latch is None:
+        raise ScanError("No pending hardware trial or emergency stop for this UUID and database")
+    record = json.loads(row["record"]) if row else None
+    fingerprint = verify_target(driver.identity(), driver_version)
+    if record is not None and fingerprint != record["fingerprint"]:
         raise ControlFailure("Hardware fingerprint differs from the pending trial")
     warnings = restore_all(driver)
     _, _, sample = verify_stock(driver, envelope=envelope)
-    if record.get("factory_limit_w") is not None and abs(sample["power_limit_w"] - record["factory_limit_w"]) > .5:
+    if (record is not None and record.get("factory_limit_w") is not None
+            and abs(sample["power_limit_w"] - record["factory_limit_w"]) > .5):
         raise ControlFailure("Enforced power limit differs from the factory value recorded for the trial")
-    record["recovered_at"] = utc_now()
-    record["recovery_warnings"] = warnings
-    write_record(db, record, "recovered")
-    log_event(db, record["id"], "recover", "stock verified by readback")
-    return record
+    if record is not None:
+        record["recovered_at"] = utc_now()
+        record["recovery_warnings"] = warnings
+        write_record(db, record, "recovered")
+        log_event(db, record["id"], "recover", "stock verified by readback")
+    if latch is not None:
+        arbiter.clear("hardware-recover verified stock")
+        log_event(db, latch.get("trial"), "recover",
+                  f"emergency stop cleared after verified stock (latched: {latch.get('reason')})")
+    return record or {"id": None, "recovered_at": utc_now(), "recovery_warnings": warnings, "estop": latch}
