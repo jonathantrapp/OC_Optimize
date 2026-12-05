@@ -132,7 +132,10 @@ jobs:
           sha256sum -c SHA256SUMS
           src="oc-optimize-$GITHUB_REF_NAME-source.zip"
           git -C source archive --format=zip --prefix="oc-optimize-$GITHUB_REF_NAME/" -o "../$src" HEAD
+          # The Windows job writes SHA256SUMS without a final newline.
+          [ -n "$(tail -c1 SHA256SUMS)" ] && echo >> SHA256SUMS
           sha256sum "$src" >> SHA256SUMS
+          sha256sum -c SHA256SUMS
           # A release made on github.com already exists: attach the assets to it.
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" oc-optimize-windows-x64.zip "$src" SHA256SUMS \
