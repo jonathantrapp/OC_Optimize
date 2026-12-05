@@ -34,6 +34,8 @@
 
 `telemetry_fault` requires core temperature, power draw, enforced power limit, voltage and the *effective* graphics clock. Each must be finite, non-boolean and plausible (voltage 400–1,100 mV or the configured ceiling, clock 0–3,000 MHz). A missing or out-of-range reading counts as invalid telemetry, a `ControlFailure`, never a limit.
 
+NVAPI exposes P0 offsets and the graphics V/F table through separate reads. The table can include the P0 core offset in every row. The controller checks the P0 core and memory values separately, then requires every V/F delta and configured frequency to match the stock curve plus the requested point offset and, on a coupled readback, the global core offset. All rows must use the same convention throughout the trial. Stock verification still requires zero P0 and point offsets.
+
 ## Emergency stop and write arbitration
 
 Lock files live in `OC_OPTIMIZE_LOCK_DIR`, else `%LOCALAPPDATA%\OC_Optimize\locks`, else `~/.local/state/oc-optimize/locks`:

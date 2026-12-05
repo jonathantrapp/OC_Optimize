@@ -11,6 +11,7 @@ Scope: Windows 11 x64, RTX 3070 Founders Edition (PCI `0x248410DE`, subsystem `0
 3. Ensure good airflow and note the ambient temperature. Stay at the machine for every supervised command. Ctrl+C is always safe: the controller rolls back, and if it can't, the watchdog process does.
 4. Get the GPU UUID: `nvidia-smi -L` gives `GPU-xxxxxxxx-…`. In PowerShell: `$gpu = 'GPU-…'`.
 5. Keep all evidence in one database: `$db = 'local\windows.sqlite3'`.
+6. Open PowerShell with **Run as administrator** before running commands that write GPU settings, including the integration test and recovery. Keep the controller and its watchdog in the same elevated session. Read-only checks can run in a regular PowerShell window.
 
 ## 1. Install and self-check (read-only)
 
@@ -62,7 +63,8 @@ All gate writes lower clocks or voltage relative to stock.
 **Pass:** `Integration test PASSED`. Record `memory_calibration.clock_ratio` (effective memory MHz per NVAPI MHz) and `stock_peak_voltage_mv` from `local\gate.json`. The pass is bound to the GPU UUID, the driver version, the SHA-256 of both native binaries, the application version and the safety limits, and expires after 30 days. If a later integration test with the same binding fails, writes are disabled again.
 
 Things that can legitimately fail here, and what each means:
-- *VRAM workload not in P0*: P0 memory offsets wouldn't apply to it. Report it: the light Vulkan load inside the VRAM workload isn't holding P0 on your system.
+- *VRAM workload not in P0*: P0 memory offsets cannot apply in P2. In NVIDIA Profile Inspector, set **CUDA - Force P2 State** to **Off**, apply the change, and rerun the integration test. This resolved the P2 issue on the RTX 3070 FE with driver 617.42. If the VRAM workload still fails the P0 check, stop and keep the gate evidence.
+- *NVOC write permission failure*: run the integration test from an administrator PowerShell window. Keep the stdout and stderr excerpts in the failure record if the elevated run still fails.
 - *Lock not honoured / clock above the request*: the NVAPI lock path doesn't behave as assumed on this driver. Don't run `hardware-vf-scan`.
 - *Watchdog didn't verify rollback*: don't continue. Run `hardware-recover` (section 9).
 

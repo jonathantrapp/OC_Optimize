@@ -71,6 +71,17 @@ def settings(state):
     }
 
 
+def graphics_vftable(state):
+    core = state["offsets"]["core"] if state.get("coupled_core_curve") else 0
+    points = []
+    for index, mv, stock in state["curve"]:
+        delta = core + state["points"].get(str(index), 0)
+        points.append({"domain": "gpc", "index": index, "voltage_uv": int(mv * 1000),
+                       "frequency_khz": int((stock + delta) * 1000), "default_frequency_khz": int(stock * 1000),
+                       "delta_khz": delta * 1000})
+    return {"domain": "gpc", "points": points}
+
+
 def main(args):
     if args == ["--oc-optimize-interface"]:
         print(INTERFACE)
@@ -116,10 +127,7 @@ def main(args):
         elif command == "get-public-gpc-rail-volt-boost":
             envelope(command, {"voltage_boost_percent": state["boost"]})
         elif command == "get-public-vftable":
-            envelope(command, {"domain": "gpc", "points": [
-                {"domain": "gpc", "index": i, "voltage_uv": int(mv * 1000), "frequency_khz": int((f + state["points"].get(str(i), 0)) * 1000),
-                 "default_frequency_khz": int(f * 1000), "delta_khz": int(state["points"].get(str(i), 0) * 1000)}
-                for i, mv, f in state["curve"]]})
+            envelope(command, graphics_vftable(state))
         elif command == "get-pstate-global-freq-offset":
             domain = rest[1]
             envelope(command, {"pstate": "P0", "offset_khz": state["offsets"][domain] * 1000})

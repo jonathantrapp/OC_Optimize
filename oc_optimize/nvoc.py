@@ -110,6 +110,15 @@ def parse_envelope(raw, command):
         raise ControlFailure(f"Invalid NVOC result for {command}: {exc}") from exc
 
 
+def _output_detail(stdout, stderr):
+    def excerpt(stream):
+        if isinstance(stream, bytes):
+            stream = stream.decode("utf-8", errors="replace")
+        return (stream or "").strip()[-1500:] or "(empty)"
+
+    return f"stdout: {excerpt(stdout)}\nstderr: {excerpt(stderr)}"
+
+
 def parse_curve(output):
     """Graphics-domain V/F points exactly as the driver reports them."""
     points = []
@@ -199,7 +208,7 @@ class Nvoc:
         # labelled EMULATED everywhere, never HARDWARE_MEASURED.
         self.emulated = bool(self.prefix)
         self._arbiter = None
-        if self._run("--oc-optimize-interface").strip() != INTERFACE:
+        if self._run("--oc-optimize-interface").stdout.strip() != INTERFACE:
             raise ScanError("The NVOC executable lacks the pinned OC Optimize v3 interface patch")
 
     def _run(self, *args):
@@ -209,16 +218,21 @@ class Nvoc:
                 timeout=COMMAND_TIMEOUT_S, check=False, env=self.env,
             )
         except subprocess.TimeoutExpired as exc:
-            raise ControlFailure(f"NVOC watchdog timeout for {args[-1]}") from exc
+            detail = _output_detail(exc.stdout, exc.stderr)
+            raise ControlFailure(f"NVOC watchdog timeout for {args[-1]}\n{detail}") from exc
         except OSError as exc:
             raise ControlFailure(f"NVOC could not be started: {exc}") from exc
         if result.returncode:
-            raise ControlFailure(f"NVOC command failed ({result.returncode}): {result.stderr.strip()[:350]}")
-        return result.stdout
+            detail = _output_detail(result.stdout, result.stderr)
+            raise ControlFailure(f"NVOC command failed ({result.returncode})\n{detail}")
+        return result
 
     def _invoke(self, command, *args):
-        output = self._run("--nvapi", "--gpu", self.gpu, "--output", "json", "--no-color", command, *args)
-        return parse_envelope(output, command)
+        result = self._run("--nvapi", "--gpu", self.gpu, "--output", "json", "--no-color", command, *args)
+        try:
+            return parse_envelope(result.stdout, command)
+        except ControlFailure as exc:
+            raise ControlFailure(f"{exc}\n{_output_detail(result.stdout, result.stderr)}") from exc
 
     @property
     def arbiter(self):
