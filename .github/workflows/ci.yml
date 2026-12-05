@@ -5,6 +5,8 @@ on:
     branches: [main]
     tags: ['v*']
   pull_request:
+  release:
+    types: [published]
 
 permissions:
   contents: read
@@ -112,7 +114,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum -c SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" oc-optimize-windows-x64.zip SHA256SUMS \
-            --repo "$GITHUB_REPOSITORY" --prerelease \
-            --title "OC Optimize $GITHUB_REF_NAME" \
-            --notes "Requires supervised hardware validation before use. See docs/windows-validation.md."
+          # A release made on github.com already exists: attach the assets to it.
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" oc-optimize-windows-x64.zip SHA256SUMS \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" oc-optimize-windows-x64.zip SHA256SUMS \
+              --repo "$GITHUB_REPOSITORY" --prerelease \
+              --title "OC Optimize $GITHUB_REF_NAME" \
+              --notes "Not hardware-validated. Requires supervised hardware validation before use: see docs/windows-validation.md."
+          fi
