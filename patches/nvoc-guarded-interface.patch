@@ -1,0 +1,112 @@
+diff --git a/auto-optimizer/src/main.rs b/auto-optimizer/src/main.rs
+index 2a82074..d1bfd6e 100644
+--- a/auto-optimizer/src/main.rs
++++ b/auto-optimizer/src/main.rs
+@@ -112,6 +112,9 @@ fn main_result() -> Result<i32, Box<dyn std::error::Error>> {
+     init_scan_cli_color(matches.get_flag("no_color"));
+ 
+     let (command_name, _) = matches.subcommand().expect("subcommand required");
++    if matches!(command_name, "autoscan-vfp" | "autoscan-vfp-legacy" | "optimize") {
++        return Err("Unbounded upstream autoscan is disabled in OC Optimize. Use oc_optimize simulate.".into());
++    }
+     let requirements = command_requirements(command_name).expect("known subcommand");
+ 
+     if requirements.target == TargetRequirement::None {
+diff --git a/cli/src/lib.rs b/cli/src/lib.rs
+index 4d99109..21a51c5 100644
+--- a/cli/src/lib.rs
++++ b/cli/src/lib.rs
+@@ -3860,6 +3860,9 @@ fn execute_target(
+             if let Ok(nvml) = target.nvml()
+                 && let Some(map) = value.as_object_mut()
+             {
++                if let Ok(driver) = nvml.sys_driver_version() {
++                    map.insert("driver_version".to_string(), json!(driver));
++                }
+                 let (_current, max) = nvoc_core::nvml::query_nvml_pcie_link_gen(nvml, target.id.0);
+                 if let Some(max) = max {
+                     map.insert("max_pcie_link_gen".to_string(), json!(max));
+diff --git a/cli/src/main.rs b/cli/src/main.rs
+index 498a8b5..b4125a5 100644
+--- a/cli/src/main.rs
++++ b/cli/src/main.rs
+@@ -17,8 +17,13 @@ fn main() {
+ }
+ 
+ fn cli_main() {
+-    let args = std::env::args().skip(1);
+-    let invocation = match nvoc_cli::parse_args(args) {
++    let args: Vec<String> = std::env::args().skip(1).collect();
++    if args == ["--oc-optimize-interface"] {
++        println!("oc-optimize-nvoc/1 4c05f97576511f59c519953c9205bf9959ffb96b");
++        return;
++    }
++    let guarded = std::env::var_os("OC_OPTIMIZE_GUARDED").is_some();
++    let invocation = match nvoc_cli::parse_args(args.iter().cloned()) {
+         Ok(invocation) => invocation,
+         Err(err) if err.print_clap() => {
+             exit(err.exit_code());
+@@ -35,16 +40,53 @@ fn cli_main() {
+ 
+     nvoc_cli_common::color::init(invocation.no_color);
+ 
+-    // G-Helper OC conflict guard (Windows only): back up + strip G-Helper's
+-    // persisted GPU OC keys before any GPU call — the standalone-CLI twin of
+-    // the TUI/GUI startup guards. Best-effort and silent unless something
+-    // actionable happened (keys stripped / GHelper.exe alive); diagnostics
+-    // go to stderr so stdout stays pristine for output parsers.
+-    let ghelper_running = nvoc_cli_common::ghelper_guard::ghelper_running();
+-    let ghelper = nvoc_cli_common::ghelper_guard::run_guard(None, ghelper_running);
+-    if !ghelper.removed.is_empty() || ghelper.ghelper_running == Some(true) {
+-        for line in &ghelper.lines {
+-            eprintln!("{line}");
++    if guarded {
++        use nvoc_cli::Command;
++        let read_only = matches!(
++            invocation.command,
++            Some(
++                Command::GetInfo
++                    | Command::GetUuid
++                    | Command::GetStatus
++                    | Command::GetSettings
++                    | Command::GetPublicVftable
++                    | Command::GetPstateGlobalFreqOffset
++                    | Command::GetPublicGpcRailVoltBoost
++            )
++        );
++        // Only the exact on-demand P0 clock operation used by the supervisor.
++        // Bounds here are intentionally independent of the Python caller.
++        let offset_trial = args.len() == 12
++            && args[0] == "--nvapi"
++            && args[1] == "--gpu"
++            && args[2].starts_with("GPU-")
++            && args[3..8] == ["--output", "json", "--no-color", "set-pstate-global-freq-offset", "--domain"]
++            && args[9..11] == ["--pstate", "P0"]
++            && match args[8].as_str() {
++                "core" => matches!(args[11].parse::<u32>(), Ok(0 | 15 | 30)),
++                "memory" => matches!(args[11].parse::<u32>(), Ok(0 | 100 | 200)),
++                _ => false,
++            }
++            && std::env::var("OC_OPTIMIZE_GUARDED").as_deref() == Ok("supervised");
++        if invocation.gpu_specs.len() != 1
++            || !invocation.gpu_specs[0].starts_with("GPU-")
++            || (!read_only && !offset_trial)
++        {
++            eprintln!("OC Optimize guarded mode rejected this command.");
++            exit(2);
++        }
++    } else {
++        // G-Helper OC conflict guard (Windows only): back up + strip G-Helper's
++        // persisted GPU OC keys before any GPU call — the standalone-CLI twin of
++        // the TUI/GUI startup guards. Best-effort and silent unless something
++        // actionable happened (keys stripped / GHelper.exe alive); diagnostics
++        // go to stderr so stdout stays pristine for output parsers.
++        let ghelper_running = nvoc_cli_common::ghelper_guard::ghelper_running();
++        let ghelper = nvoc_cli_common::ghelper_guard::run_guard(None, ghelper_running);
++        if !ghelper.removed.is_empty() || ghelper.ghelper_running == Some(true) {
++            for line in &ghelper.lines {
++                eprintln!("{line}");
++            }
+         }
+     }
+ 

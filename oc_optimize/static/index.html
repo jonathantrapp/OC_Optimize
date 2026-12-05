@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OC Optimize · Experiment dashboard</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">OC<span>▰</span> Optimize</a>
+    <nav aria-label="Sections">
+      <a href="#overview">Overview</a>
+      <a href="#boundaries">Boundaries</a>
+      <a href="#trials">Trials</a>
+      <a href="#history">History</a>
+    </nav>
+    <span class="mode"><i></i> Simulation</span>
+  </header>
+
+  <main id="overview">
+    <header class="heading">
+      <div>
+        <div class="eyebrow">NVOC v0.3.1-alpha.1 <span> / </span> GA104</div>
+        <h1>Experiment dashboard</h1>
+        <p>RTX 3070 Founders Edition · Samsung 8 GB GDDR6</p>
+      </div>
+      <div class="run-state" id="run-state" role="status">Loading experiment…</div>
+    </header>
+
+    <section class="metrics" aria-label="Experiment metrics">
+      <article><h2>Trials recorded</h2><strong id="trial-count">—</strong><small id="trial-pass">Awaiting experiment</small></article>
+      <article><h2>Peak core</h2><strong id="max-core">—</strong><small id="core-ceiling">Core ceiling 80 °C</small></article>
+      <article><h2>Peak hotspot</h2><strong id="max-hotspot">—</strong><small id="hotspot-ceiling">Hotspot ceiling 95 °C</small></article>
+      <article><h2>Best efficiency</h2><strong id="best-efficiency">—</strong><small>Relative to the modeled reference</small></article>
+    </section>
+
+    <section class="card progress">
+      <div class="card-heading"><h2>Scan progress</h2><span id="run-id">No experiment selected</span></div>
+      <ol id="phases" class="phases"></ol>
+    </section>
+
+    <section class="chart-grid" id="boundaries">
+      <article class="card">
+        <div class="card-heading"><div><h2>Voltage–frequency curve</h2><p>Highest passing frequency at each modeled voltage bin</p></div></div>
+        <div class="legend"><span><i class="lime"></i> Passing frequency</span><span><i class="gray"></i> Stock model</span></div>
+        <canvas id="curve-chart" role="img" aria-label="Modeled stock and passing voltage–frequency curves"></canvas>
+      </article>
+      <article class="card">
+        <div class="card-heading"><div><h2>Thermal trace</h2><p id="sample-label">Select a trial to inspect its samples</p></div></div>
+        <div class="legend"><span><i class="lime"></i> Core</span><span><i class="orange"></i> Hotspot</span></div>
+        <canvas id="thermal-chart" role="img" aria-label="Core and hotspot temperatures for the selected trial"></canvas>
+      </article>
+    </section>
+
+    <section class="card">
+      <div class="card-heading"><div><h2>Confirmed profiles</h2><p>Extended simulated workload runs at 22 °C and 30 °C ambient</p></div></div>
+      <div id="profiles" class="profile-grid"></div>
+    </section>
+
+    <section class="card data-card">
+      <div class="card-heading"><div><h2>Stability boundaries</h2><p>Independent core and memory characterization</p></div></div>
+      <div class="boundary-grid">
+        <div class="table-scroll">
+          <table><caption>Core by voltage</caption><thead><tr><th>Voltage</th><th>Passing offset</th><th>First rejected</th><th>Coverage</th></tr></thead><tbody id="core-rows"></tbody></table>
+        </div>
+        <div class="table-scroll">
+          <table><caption>Memory at reference voltage</caption><thead><tr><th>Offset</th><th>Result</th><th>Reason</th></tr></thead><tbody id="memory-rows"></tbody></table>
+        </div>
+      </div>
+    </section>
+
+    <section id="trials" class="card data-card">
+      <div class="card-heading"><div><h2>Trial log</h2><p>Open a trial to inspect its thermal trace</p></div></div>
+      <div class="table-scroll trial-scroll">
+        <table><thead><tr><th>Trial</th><th>Phase</th><th>Voltage</th><th>Core offset</th><th>Memory offset</th><th>Result</th><th>Reason</th></tr></thead><tbody id="trial-rows"></tbody></table>
+      </div>
+    </section>
+
+    <section id="history" class="card data-card">
+      <div class="card-heading"><div><h2>Historical benchmarks</h2><p>Imported records retain their original provenance and stay outside the optimizer</p></div></div>
+      <div class="table-scroll">
+        <table><thead><tr><th>Date</th><th>Benchmark</th><th>Configuration</th><th>Score</th><th>Source</th></tr></thead><tbody id="history-rows"></tbody></table>
+      </div>
+    </section>
+
+    <section class="card data-card">
+      <div class="card-heading"><div><h2>Supervised hardware trials</h2><p>Windows measurements from this database</p></div></div>
+      <div class="table-scroll">
+        <table><thead><tr><th>Trial</th><th>Core offset</th><th>Memory offset</th><th>Peak core</th><th>Peak hotspot</th><th>Samples</th><th>Result</th></tr></thead><tbody id="hardware-rows"></tbody></table>
+      </div>
+    </section>
+
+    <footer>OC Optimize · Simulated profiles require separate hardware validation.</footer>
+  </main>
+</body>
+</html>

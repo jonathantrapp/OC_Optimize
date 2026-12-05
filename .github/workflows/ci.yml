@@ -1,0 +1,42 @@
+name: Verification
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  simulator:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.11', '3.13']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Test without NVIDIA hardware
+        run: python -m unittest discover -s tests -v
+      - name: Exercise the command-line workflow
+        run: |
+          python -m oc_optimize simulate --quiet --joint-trials 8
+          python -m oc_optimize report --out out
+  nvoc-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the patched native build without a GPU
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch v0.3.1-alpha.1 --recurse-submodules https://github.com/Skyworks-Neo/nvoc.git nvoc-upstream
+          Set-Location nvoc-upstream
+          if ((git rev-parse HEAD) -ne '4c05f97576511f59c519953c9205bf9959ffb96b') { throw 'Unexpected upstream revision' }
+          git apply --check ../patches/nvoc-guarded-interface.patch
+          git apply ../patches/nvoc-guarded-interface.patch
+          rustup toolchain install 1.95.0 --profile minimal
+          cargo +1.95.0 check --locked -p nvoc-cli -p cli-stressor-cuda-rs
+          cargo +1.95.0 check --locked -p nvoc-auto-optimizer --no-default-features
