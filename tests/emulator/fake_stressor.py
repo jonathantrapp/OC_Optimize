@@ -59,6 +59,8 @@ def main():
         memory = state["offsets"]["memory"]
         edc_start = state["memory_max"] - state["memory_edc_window"]
         state["load"] = None
+        if "post_load_curve" in state:
+            state["curve"] = state["post_load_curve"]
     if args.vulkan_only:
         sys.exit(1 if failure else 0)
     base = 5.0e9 * (1 + memory * .0001)

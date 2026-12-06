@@ -105,6 +105,7 @@ class GpuArbiter:
         if not SAFE_GPU.fullmatch(gpu):
             raise ValueError("Supply one exact GPU UUID")
         self.gpu = gpu
+        self.database = None
         self.folder = Path(lock_dir) if lock_dir is not None else default_lock_dir()
         self.folder.mkdir(parents=True, exist_ok=True)
         self.estop_path = self.folder / f"{gpu}.estop"
@@ -177,7 +178,7 @@ class GpuArbiter:
         if (existing := self.latched()) is not None:
             return existing
         record = {"at": datetime.now(UTC).isoformat(), "reason": str(reason), "trial": trial, "source": source,
-                  "pid": os.getpid(), "gpu": self.gpu}
+                  "pid": os.getpid(), "gpu": self.gpu, "database": self.database}
         temp = self.folder / f"{self.gpu}.estop.{os.getpid()}.{threading.get_ident()}.tmp"
         with temp.open("w", encoding="utf-8") as handle:
             json.dump(record, handle)

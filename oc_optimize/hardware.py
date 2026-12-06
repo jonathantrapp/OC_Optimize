@@ -145,6 +145,23 @@ class Baseline:
     reference: dict = field(default_factory=dict)
 
 
+def verify_curve_rows(curve, baseline=None):
+    """On GA104 the driver can move the default and configured clock together.
+
+    Public VFP deltas come from a separate NVAPI table. Check both planes in
+    the same readback, with the original index/voltage topology when available.
+    """
+    if baseline is not None:
+        expected = [(row["index"], row["voltage_mv"]) for row in baseline.curve]
+        observed = [(p.index, p.voltage_mv) for p in curve]
+        if expected != observed:
+            raise ControlFailure(f"V/F point index/voltage topology changed: {observed} (expected {expected})")
+    for p in curve:
+        if (min(p.frequency_mhz, p.default_mhz, p.voltage_mv) <= 0 or
+                round((p.frequency_mhz - p.default_mhz) * 1000) != round(p.delta_mhz * 1000)):
+            raise ControlFailure(f"Inconsistent V/F point readback: {asdict(p)}")
+
+
 def verify_stock(driver, baseline=None, envelope=None):
     """Verify zero offsets, an unmodified curve, no locks, zero voltage boost,
     intact protection planes and valid telemetry. Returns (settings, curve,
@@ -160,8 +177,7 @@ def verify_stock(driver, baseline=None, envelope=None):
     curve = driver.curve()
     if changed := curve_deltas(curve):
         raise ControlFailure(f"V/F curve has non-stock point offsets: {changed}")
-    if baseline is not None and [asdict(point) for point in curve] != baseline.curve:
-        raise ControlFailure("V/F curve differs from the stock baseline")
+    verify_curve_rows(curve, baseline)
     if driver.lock_mv() is not None:
         raise ControlFailure("A voltage lock is active")
     driver.verify_offsets(0, 0)
@@ -233,6 +249,17 @@ def operating_point(samples, expect):
         "peak_voltage_mv": max(s["voltage_mv"] for s in loaded),
         "pstates": sorted({str(s.get("pstate")) for s in loaded}),
     }
+    # The native process may spend its last sample(s) in idle P8 while writing
+    # the verdict. Require a contiguous P0 window and the same coverage used
+    # for operating points. Never accept P2 or a transition inside that window.
+    if samples[0].get("workload") == "vram":
+        p0 = [i for i, s in enumerate(loaded) if s.get("pstate") == "P0"]
+        summary["p0_fraction"] = len(p0) / len(loaded)
+        if (p0 and summary["p0_fraction"] >= IN_TARGET_FRACTION and p0[-1] - p0[0] + 1 == len(p0)
+                and all(s.get("pstate") == "P0" or (s.get("pstate") == "P8" and
+                        0 < (s.get("memory_clock_mhz") or 0) < 1000) for s in loaded)
+                and all(loaded[i].get("memory_clock_mhz") for i in p0)):
+            summary["p0_memory_mhz"] = median(loaded[i]["memory_clock_mhz"] for i in p0)
     if not expect:
         return summary, None
     # Over-limit readings fail on any single sample, warm-up included: a
@@ -315,6 +342,13 @@ def restore_all(driver):
         except ScanError as exc:
             errors.append(str(exc))
     return errors
+
+
+def native_output(folder, command, returncode):
+    return {"command": command, "returncode": returncode, **{
+        stream: (folder / f"{stream}.log").read_text(encoding="utf-8", errors="replace")
+        for stream in ("stdout", "stderr")
+    }}
 
 
 class NullWatchdog:
@@ -406,8 +440,8 @@ class HardwareSession:
                 raise ControlFailure(f"Stock {name} reference did not pass: {record['fault']}")
             self.baseline.reference[name] = record["results"][name]
             summary = record["operating"].get(name, {})
-            if summary.get("median_memory_mhz") and self.baseline.stock_memory_mhz is None and name != "cuda":
-                self.baseline.stock_memory_mhz = summary["median_memory_mhz"]
+            if name == "vram":
+                self.baseline.stock_memory_mhz = summary.get("p0_memory_mhz")
         return self.baseline
 
     # ----- trial ----------------------------------------------------------------------------
@@ -432,11 +466,13 @@ class HardwareSession:
             "expect": spec.expect, "workloads": list(spec.workloads), "duration_s": spec.seconds,
             "attempted": [], "samples": [], "results": {}, "operating": {}, "note": spec.note,
             "envelope": self.envelope.as_dict(), "factory_limit_w": self.baseline.factory_limit_w,
+            "stock_curve": self.baseline.curve, "stock_protection": self.baseline.protection,
         }
         write_record(self.db, record, "pending")
-        cursor = self.events.cursor()
         failure = None
+        cursor = None
         try:
+            cursor = self.events.cursor()
             budget = sum(parse_entry(entry, spec.seconds)[1] + 60 for entry in spec.workloads)
             self.watchdog.arm(record["id"], None, time.monotonic() + 120 + budget)
             self.guard(record["id"])
@@ -465,7 +501,7 @@ class HardwareSession:
             record.setdefault("fault", None)
             self.rollback(record, spec, cursor)
         self.watchdog.disarm()
-        if record["outcome"] in ("unstable", "driver_reset"):
+        if spec.experimental and record["outcome"] in ("unstable", "driver_reset"):
             try:
                 self.clean_baseline(record)
             except BaseException as exc:
@@ -522,15 +558,10 @@ class HardwareSession:
         lock = self.driver.lock_mv()
         self.watchdog.heartbeat()
         stock = {point["index"]: point for point in self.baseline.curve}
-        if stock.keys() != {point.index for point in curve} or any(
-            (point.voltage_mv, point.default_mhz) != (stock[point.index]["voltage_mv"], stock[point.index]["default_mhz"])
-            for point in curve
-        ):
-            raise ControlFailure("V/F point indices, voltages or default frequencies differ from stock")
+        verify_curve_rows(curve, self.baseline)
         if any(mhz and index not in stock for index, mhz in spec.points.items()):
             raise ControlFailure("Requested V/F offset refers to a point outside the stock curve")
-        stock_frequencies = all(point.frequency_mhz == stock[point.index]["frequency_mhz"] for point in curve)
-        if not deltas and stock_frequencies and offsets == {"core": 0, "memory": 0} and lock is None and spec.experimental:
+        if not deltas and offsets == {"core": 0, "memory": 0} and lock is None and spec.experimental:
             if initial:
                 raise ControlFailure("NVOC acknowledged the writes but the readback is stock")
             raise DriverReset("Candidate settings reverted to stock without a request (driver reset)")
@@ -542,8 +573,7 @@ class HardwareSession:
         for core_mhz in candidates:
             for point in curve:
                 expected = core_mhz + spec.points.get(point.index, 0)
-                if (point.delta_mhz != expected
-                        or point.frequency_mhz != stock[point.index]["frequency_mhz"] + expected):
+                if point.delta_mhz != expected:
                     break
             else:
                 curve_core_mhz = core_mhz
@@ -552,7 +582,7 @@ class HardwareSession:
             raise ControlFailure(f"V/F point readback does not match the requested curve (point {point.index}: "
                                  f"delta {point.delta_mhz} MHz instead of {expected} MHz, "
                                  f"frequency {point.frequency_mhz} MHz instead of "
-                                 f"{stock[point.index]['frequency_mhz'] + expected} MHz)")
+                                 f"{point.default_mhz + expected} MHz)")
         expected_lock = stock[spec.lock_point]["voltage_mv"] if spec.lock_point is not None else None
         if (lock is None) != (expected_lock is None) or (lock is not None and abs(lock - expected_lock) > .5):
             raise ControlFailure(f"Voltage lock readback {lock} mV differs from {expected_lock} mV")
@@ -587,9 +617,9 @@ class HardwareSession:
             command = [*self.stressor, *workload.command(self.driver.gpu, seconds, verdict_path)]
             deadline = time.monotonic() + seconds + 45
             started = time.monotonic()
-            with (temp / "stdout.log").open("wb") as log:
+            with (temp / "stdout.log").open("wb") as log, (temp / "stderr.log").open("wb") as err:
                 self.guard(record["id"])
-                process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, cwd=temp,
+                process = subprocess.Popen(command, stdout=log, stderr=err, cwd=temp,
                                            env={**os.environ, **workload.env})
                 try:
                     # Arm with the pid, then re-check: a trip between process
@@ -611,17 +641,28 @@ class HardwareSession:
                                             require_hotspot=self.baseline.idle.get("hotspot_c") is not None,
                                             require_memory=bool(spec.memory_mhz))
                         self.sleep(SAMPLE_INTERVAL_S)
+                except BaseException:
+                    record["native_failure"] = {"command": command, "returncode": process.poll()}
+                    raise
                 finally:
                     if process.poll() is None:
                         process.kill()
                         process.wait(timeout=10)
-            if self.events.cursor() != cursor:
-                raise DriverReset("New Windows display-driver reset event")
-            text = (temp / "stdout.log").read_text(encoding="utf-8", errors="replace")
-            verdict = json.loads(verdict_path.read_text(encoding="utf-8")) if verdict_path.is_file() else None
-        metrics = evaluate(workload, verdict, text, process.returncode, seconds)
+                    if "native_failure" in record:
+                        record["native_failure"].update(native_output(temp, command, process.returncode))
+            try:
+                if self.events.cursor() != cursor:
+                    raise DriverReset("New Windows display-driver reset event")
+                output = native_output(temp, command, process.returncode)
+                verdict = json.loads(verdict_path.read_text(encoding="utf-8")) if verdict_path.is_file() else None
+                metrics = evaluate(workload, verdict, output["stdout"] + "\n" + output["stderr"], process.returncode, seconds)
+            except BaseException:
+                record["native_failure"] = native_output(temp, command, process.returncode)
+                raise
         summary, problem = operating_point(samples, spec.expect)
         record["operating"][workload.name] = summary
+        if workload.name == "vram" and spec.memory_mhz and summary.get("p0_memory_mhz") is None:
+            raise ControlFailure(f"VRAM offset verification requires P0 throughout loaded samples: {summary}")
         if problem:
             raise problem[0](problem[1])
         metrics["samples"] = len(samples)
@@ -656,10 +697,16 @@ class HardwareSession:
             record["rollback_verified_at"] = utc_now()
         except BaseException as exc:
             record["rollback_fault"] = str(exc) or type(exc).__name__
+            record["pre_rollback_outcome"] = record.get("outcome")
             record["outcome"] = "control_failure"
+            self.latch(f"rollback unverified: {record['rollback_fault']}", record["id"])
             write_record(self.db, record, "pending")
             log_event(self.db, record["id"], "controller", f"rollback unverified: {record['rollback_fault']}")
-            raise ControlFailure("Hardware rollback is unverified. Stop all workloads and run hardware-recover.") from exc
+            raise ControlFailure(f"Hardware rollback is unverified for trial {record['id']} "
+                                 f"({record.get('phase')}, {spec.workloads}). "
+                                 f"Original outcome: {record['pre_rollback_outcome']}; fault: {record.get('fault')}. "
+                                 f"Rollback: {record['rollback_fault']}. Stop workloads and run hardware-recover "
+                                 "using the same database.") from exc
 
     def clean_baseline(self, record):
         """After a recoverable failure: verified stock readback plus a stock
@@ -717,17 +764,33 @@ def recover(db, driver, driver_version=EXPECTED_DRIVER, envelope=None):
     ).fetchone()
     arbiter = getattr(driver, "arbiter", None)
     latch = arbiter.latched() if arbiter is not None else None
+    database = db.execute("PRAGMA database_list").fetchone()[2]
+    if latch and latch.get("database") and Path(latch["database"]) != Path(database):
+        raise ControlFailure(f"Emergency stop belongs to {latch['database']}. Run hardware-recover with that database.")
     if not row and latch is None:
-        raise ScanError("No pending hardware trial or emergency stop for this UUID and database")
+        previous = db.execute("SELECT id, state FROM hardware_trial WHERE gpu=? ORDER BY rowid DESC LIMIT 1",
+                              (driver.gpu.casefold(),)).fetchone()
+        detail = f" Last trial {previous[0]} is {previous[1]}." if previous else " No trials for this GPU."
+        raise ScanError(f"No pending hardware trial or emergency stop for this UUID and database ({database}).{detail}")
     record = json.loads(row["record"]) if row else None
     fingerprint = verify_target(driver.identity(), driver_version)
     if record is not None and fingerprint != record["fingerprint"]:
         raise ControlFailure("Hardware fingerprint differs from the pending trial")
-    warnings = restore_all(driver)
-    _, _, sample = verify_stock(driver, envelope=envelope)
-    if (record is not None and record.get("factory_limit_w") is not None
-            and abs(sample["power_limit_w"] - record["factory_limit_w"]) > .5):
-        raise ControlFailure("Enforced power limit differs from the factory value recorded for the trial")
+    if arbiter is not None and latch is None:
+        arbiter.latch("pending trial recovery in progress", record["id"], source="recover")
+        latch = arbiter.latched()
+    baseline = None
+    if record and "stock_curve" in record and "stock_protection" in record:
+        baseline = Baseline(fingerprint, record["stock_protection"], record["stock_curve"], {}, record["factory_limit_w"])
+    try:
+        warnings = restore_all(driver)
+        _, _, sample = verify_stock(driver, baseline, envelope)
+        if (record is not None and record.get("factory_limit_w") is not None
+                and abs(sample["power_limit_w"] - record["factory_limit_w"]) > .5):
+            raise ControlFailure("Enforced power limit differs from the factory value recorded for the trial")
+    except Exception as exc:
+        log_event(db, record["id"] if record else None, "recover", f"stock verification failed: {exc}")
+        raise
     if record is not None:
         record["recovered_at"] = utc_now()
         record["recovery_warnings"] = warnings

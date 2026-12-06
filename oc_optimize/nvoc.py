@@ -114,7 +114,7 @@ def _output_detail(stdout, stderr):
     def excerpt(stream):
         if isinstance(stream, bytes):
             stream = stream.decode("utf-8", errors="replace")
-        return (stream or "").strip()[-1500:] or "(empty)"
+        return (stream or "").rstrip() or "(empty)"
 
     return f"stdout: {excerpt(stdout)}\nstderr: {excerpt(stderr)}"
 
@@ -212,19 +212,21 @@ class Nvoc:
             raise ScanError("The NVOC executable lacks the pinned OC Optimize v3 interface patch")
 
     def _run(self, *args):
+        command = [*self.prefix, str(self.binary), *args]
+        display = subprocess.list2cmdline(command)
         try:
             result = subprocess.run(
-                [*self.prefix, str(self.binary), *args], capture_output=True, encoding="utf-8", errors="replace",
+                command, capture_output=True, encoding="utf-8", errors="replace",
                 timeout=COMMAND_TIMEOUT_S, check=False, env=self.env,
             )
         except subprocess.TimeoutExpired as exc:
             detail = _output_detail(exc.stdout, exc.stderr)
-            raise ControlFailure(f"NVOC watchdog timeout for {args[-1]}\n{detail}") from exc
+            raise ControlFailure(f"NVOC watchdog timeout: {display}\n{detail}") from exc
         except OSError as exc:
-            raise ControlFailure(f"NVOC could not be started: {exc}") from exc
+            raise ControlFailure(f"NVOC could not be started: {display}\n{exc}") from exc
         if result.returncode:
             detail = _output_detail(result.stdout, result.stderr)
-            raise ControlFailure(f"NVOC command failed ({result.returncode})\n{detail}")
+            raise ControlFailure(f"NVOC command failed ({result.returncode}): {display}\n{detail}")
         return result
 
     def _invoke(self, command, *args):

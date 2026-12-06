@@ -1,3 +1,3 @@
 """Bounded NVIDIA GPU tuning and characterization."""
 
-__version__ = "0.1.0-alpha.4"
+__version__ = "0.1.0-alpha.5"
