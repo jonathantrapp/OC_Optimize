@@ -257,8 +257,9 @@ def vram_scan(args):
                         screen_seconds=args.screen_seconds, soak_minutes=args.soak_minutes,
                         regression=args.regression_pct / 100, margin_mhz=args.margin_mhz, max_trials=args.max_trials,
                         memtest=bool(getattr(args, "memtest_vulkan", None)))
-    authorization = Authorization(memory_min_mhz=0, memory_max_mhz=config.max_mhz)
-    references = ("cuda", "vram", "memtest") if config.memtest else ("cuda", "vram")
+    authorization = Authorization(memory_min_mhz=0, memory_max_mhz=config.max_mhz,
+                                  max_lock_mv=config.memtest_lock_mv if config.memtest else 0)
+    references = ("cuda", "vram")
     if not config.memtest:
         print("No --memtest-vulkan: the VRAM scan checks integrity only, without a bandwidth regression check")
     with supervised_session(args, authorization, references=references) as (session, gate, _):
@@ -270,7 +271,7 @@ def vram_scan(args):
             "config": asdict(config), "memtest_sha256": session.memtest[2] if session.memtest else None,
         }, resume=bool(args.resume))
         session.campaign_sha = sha
-        completed = replay(session.db, campaign, ("vram-screen", "vram-soak"),
+        completed = replay(session.db, campaign, ("vram-bandwidth", "vram-screen", "vram-soak"),
                            lambda r: (r["phase"], r["knobs"]["memory_mhz"]), gpu=session.driver.gpu, sha=sha,
                            check=vram_replay_check(config, authorization))
         result = characterize_memory(session, config, campaign, calibration, completed)
@@ -406,8 +407,10 @@ def vf_replay_check(config, bins, authorization):
 
 
 def vram_replay_check(config, authorization):
-    plans = {"vram-screen": (screen_workloads(config), config.screen_seconds),
+    plans = {"vram-bandwidth": ([f"memtest@{config.screen_seconds}"], config.screen_seconds),
+             "vram-screen": (screen_workloads(config), config.screen_seconds),
              "vram-soak": (soak_workloads(config), config.screen_seconds)}
+    locked = ("vram-bandwidth", "vram-screen") if config.memtest else ()
 
     def check(record):
         workloads, seconds = plans[record["phase"]]
@@ -415,9 +418,12 @@ def vram_replay_check(config, authorization):
             return "its workloads or duration differ from the campaign configuration"
         knobs = record.get("knobs") or {}
         memory = knobs.get("memory_mhz")
-        if knobs.get("core_mhz") or knobs.get("points") or knobs.get("lock_point") is not None:
+        if knobs.get("core_mhz") or knobs.get("points"):
             return "it changed knobs other than the memory offset"
-        if type(memory) is not int or not config.floor_mhz <= memory <= config.max_mhz:
+        if (knobs.get("lock_point") is not None) != (record["phase"] in locked):
+            return "its core lock differs from the campaign configuration"
+        low = 0 if record["phase"] == "vram-bandwidth" else config.floor_mhz
+        if type(memory) is not int or not low <= memory <= config.max_mhz:
             return "its memory offset lies outside the campaign bounds"
         return _common_check(record, authorization)
 
