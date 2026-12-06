@@ -82,6 +82,7 @@ EXPECTED_DRIVER = "617.42"
 # readback is reported on a 6.25/12.5 mV grid.
 VOLTAGE_TOLERANCE_MV = 12.5
 CLOCK_TOLERANCE_MHZ = 15
+LOAD_DRIFT_MHZ = 90  # measured GA104 default-plane drift under load (HANDOFF semantics 4)
 # NVAPI performance-decrease reasons that mean a power or thermal limit:
 # thermal (1), power control (2), insufficient power (16). Bit 8 is
 # "API triggered" and is set by our own voltage lock in every locked trial.
@@ -348,7 +349,18 @@ def operating_point(samples, expect, configured=None, limit_w=None):
     # median or an in-target fraction must never hide excessive clocks.
     if "frequency_mhz" in expect:
         ceiling = max(expect["frequency_mhz"], high)
-        over = [s["clock_mhz"] for s in samples if s["clock_mhz"] > ceiling + CLOCK_TOLERANCE_MHZ]
+        # Under load the driver may raise the locked point's target within
+        # the measured default-plane drift (GA104: up to +90 MHz at an
+        # unchanged voltage). Follow its own reported target, bounded by
+        # that drift; anything beyond it still fails.
+        def allowed(s):
+            target = s.get("target_clock_mhz")
+            drifted = min(target, ceiling + LOAD_DRIFT_MHZ) if target else ceiling
+            return max(ceiling, drifted) + CLOCK_TOLERANCE_MHZ
+        over = [s["clock_mhz"] for s in samples if s["clock_mhz"] > allowed(s)]
+        drift = [s["target_clock_mhz"] for s in samples if (s.get("target_clock_mhz") or 0) > ceiling]
+        if drift:
+            summary["peak_drift_target_mhz"] = max(drift)
         if over:
             return summary, (ControlFailure, f"{len(over)} of {len(samples)} samples ran above the requested "
                                              f"{ceiling} MHz (peak {max(over)} MHz)")

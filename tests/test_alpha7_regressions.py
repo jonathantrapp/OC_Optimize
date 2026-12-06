@@ -211,6 +211,23 @@ class OperatingPointTests(unittest.TestCase):
         self.assertIs(problem[0], Inconclusive)
         self.assertIn("Unreachable", problem[1])
 
+    def test_driver_target_drift_under_load_is_followed_within_bound(self):
+        # Campaign 6129d6b4, 875 mV +15: the driver target stepped 1755 -> 1785
+        # MHz mid-run at an unchanged voltage; clocks peaked at 1779.2 MHz.
+        expect = {"voltage_mv": 700.0, "frequency_mhz": 1755.0}
+        drifted = self.samples(1749.9, 1755.0, n=20) + self.samples(1779.156, 1785.0, n=17)
+        summary, problem = operating_point(drifted, expect, (1755.0, 1755.0), 220.0)
+        self.assertIsNone(problem)
+        self.assertEqual(summary["peak_drift_target_mhz"], 1785.0)
+        # Clocks above the driver's own target still fail.
+        _, problem = operating_point(self.samples(1749.9, 1755.0, n=20) + self.samples(1810.0, 1785.0, n=17),
+                                     expect, (1755.0, 1755.0), 220.0)
+        self.assertIs(problem[0], ControlFailure)
+        # A reported target beyond the measured drift bound still fails.
+        _, problem = operating_point(self.samples(1749.9, 1755.0, n=20) + self.samples(1870.0, 1875.0, n=17),
+                                     expect, (1755.0, 1755.0), 220.0)
+        self.assertIs(problem[0], ControlFailure)
+
     def test_temperature_drift_of_the_configured_point_is_not_a_failure(self):
         # The default plane fell 15 MHz under load; the driver target followed it.
         expect = {"voltage_mv": 700.0, "frequency_mhz": 1320.0}
