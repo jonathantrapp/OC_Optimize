@@ -183,6 +183,17 @@ def verify_curve_rows(curve, baseline=None):
         raise ControlFailure(f"Inconsistent V/F point readback: {exc}") from None
 
 
+def verify_memory_table(driver):
+    """No offsets in the memory-domain V/F table, which OC Optimize never
+    writes but other tools (MSI Afterburner) do."""
+    reader = getattr(driver, "memory_deltas", None)
+    if reader is None:
+        return
+    if changed := {index: mhz for index, mhz in reader().items() if mhz}:
+        raise ControlFailure(f"Memory-domain V/F table has offsets {changed} that OC Optimize did not write "
+                             "(another tool such as MSI Afterburner?). Reset it to 0 and retry.")
+
+
 def verify_stock(driver, baseline=None, envelope=None):
     """Verify zero offsets, an unmodified curve, no locks, zero voltage boost,
     intact protection planes and valid telemetry. Returns (settings, curve,
@@ -199,6 +210,7 @@ def verify_stock(driver, baseline=None, envelope=None):
     if changed := curve_deltas(curve):
         raise ControlFailure(f"V/F curve has non-stock point offsets: {changed}")
     verify_curve_rows(curve, baseline)
+    verify_memory_table(driver)
     if driver.lock_mv() is not None:
         raise ControlFailure("A voltage lock is active")
     driver.verify_offsets(0, 0)
@@ -674,6 +686,7 @@ class HardwareSession:
         expected_lock = stock[spec.lock_point]["voltage_mv"] if spec.lock_point is not None else None
         if (lock is None) != (expected_lock is None) or (lock is not None and abs(lock - expected_lock) > .5):
             raise ControlFailure(f"Voltage lock readback {lock} mV differs from {expected_lock} mV")
+        verify_memory_table(self.driver)
         settings = self.driver.read("get-settings")
         self.guard()
         plane = protection_plane(settings)

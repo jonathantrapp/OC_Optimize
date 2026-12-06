@@ -70,9 +70,10 @@ def rollback_and_verify(driver):
         offsets = driver.offsets()
         deltas = curve_deltas(driver.curve())
         lock = driver.lock_mv()
-        verified = offsets == {"core": 0, "memory": 0} and not deltas and lock is None
+        memory = {k: v for k, v in driver.memory_deltas().items() if v} if hasattr(driver, "memory_deltas") else {}
+        verified = offsets == {"core": 0, "memory": 0} and not deltas and lock is None and not memory
         if not verified:
-            problems.append(f"readback offsets={offsets} deltas={deltas} lock={lock}")
+            problems.append(f"readback offsets={offsets} deltas={deltas} memory_table={memory} lock={lock}")
     except Exception as exc:  # noqa: BLE001
         verified = False
         problems.append(f"readback failed: {exc}")

@@ -5,6 +5,7 @@ on the physical card while single and combined point offsets, global P0 core
 offsets and voltage locks were applied at idle and then restored.
 """
 import json
+import unittest.mock
 import unittest
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -329,3 +330,43 @@ class VramVerdictTests(unittest.TestCase):
         log = [line for line in self.capture["log"] if "validate" not in line]
         with self.assertRaisesRegex(CandidateFailure, "No reference computation checks ran"):
             evaluate(WORKLOADS["vram"], self.capture["verdict"], "\n".join(log), 0, 20)
+
+
+class AfterburnerMemoryTableTests(unittest.TestCase):
+    """MSI Afterburner +100 memory programs the memory-domain V/F table, not
+    the P0 P-state delta OC Optimize writes (attended capture, 2026-12-06)."""
+
+    def setUp(self):
+        capture = json.loads((Path(__file__).parent / "fixtures/ga104-afterburner-memory-100.json").read_text())
+        self.table = {row["index"]: row["delta_khz"] / 1000 for row in capture["points"]}
+        self.emu = Emulator(memory_table={str(k): v for k, v in self.table.items()})
+        self.addCleanup(self.emu.close)
+
+    def test_capture(self):
+        self.assertEqual(self.table, {127: 0, 128: 0, 129: 0, 130: 100, 131: 100})
+
+    def test_stock_verification_detects_the_foreign_memory_offset(self):
+        from oc_optimize.hardware import verify_stock
+        from oc_optimize.nvoc import Nvoc
+
+        driver = Nvoc(NVOC, GPU, prefix=PREFIX)
+        with self.assertRaisesRegex(ControlFailure, "Memory-domain V/F table has offsets"):
+            verify_stock(driver)
+        self.emu.update(memory_table={})
+        verify_stock(driver)
+
+    def test_memory_units_reads_the_table(self):
+        from argparse import Namespace
+
+        from oc_optimize import campaigns
+
+        args = Namespace(db=self.emu.db, nvoc=NVOC, stressor=NVOC, gpu=GPU, afterburner_offset=100,
+                         _prefix=PREFIX, _platform_ok=True)
+        with unittest.mock.patch.object(campaigns, "Nvoc", lambda path, gpu: __import__(
+                "oc_optimize.nvoc", fromlist=["Nvoc"]).Nvoc(path, gpu, prefix=PREFIX)):
+            campaigns.memory_units(args)
+        from oc_optimize.store import connect
+        with connect(self.emu.db) as db:
+            payload = json.loads(db.execute("select payload from hardware_result where kind='memory-units'").fetchone()[0])
+        self.assertEqual((payload["nvapi_per_afterburner"], payload["source"]),
+                         (1.0, "memory-domain V/F table, P0 point"))

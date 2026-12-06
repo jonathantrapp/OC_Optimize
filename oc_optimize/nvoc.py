@@ -276,6 +276,21 @@ class Nvoc:
     def curve(self):
         return parse_curve(self.read("get-public-vftable", "--domain", "gpc"))
 
+    def memory_deltas(self):
+        """Programmed deltas of the memory-domain V/F table (index -> MHz).
+        OC Optimize never writes this table; MSI Afterburner programs its
+        memory offset here (measured: +100 -> points 130 and 131 +100 MHz)."""
+        output = self.read("get-public-vftable", "--domain", "memory")
+        result = {}
+        for row in output.get("points", []):
+            index, delta = row.get("index"), row.get("delta_khz")
+            if type(index) is not int or type(delta) is not int:
+                raise ControlFailure(f"Malformed memory V/F point {row}")
+            result[index] = delta / 1000
+        if not result:
+            raise ControlFailure("NVOC returned no memory-domain V/F points")
+        return result
+
     def offsets(self):
         result = {}
         for domain in ("core", "memory"):

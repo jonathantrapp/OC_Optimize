@@ -129,6 +129,13 @@ def main(args):
             envelope(command, settings(state))
         elif command == "get-public-gpc-rail-volt-boost":
             envelope(command, {"voltage_boost_percent": state["boost"]})
+        elif command == "get-public-vftable" and rest[-1:] == ["memory"]:
+            table = state.get("memory_table", {})
+            envelope(command, {"domain": "memory", "points": [
+                {"domain": "memory", "index": index, "default_frequency_khz": int(mhz * 1000),
+                 "delta_khz": int(table.get(str(index), 0) * 1000),
+                 "frequency_khz": int((mhz + table.get(str(index), 0)) * 1000)}
+                for index, mhz in ((127, 405), (128, 810), (129, 5001), (130, 6801), (131, 7001))]})
         elif command == "get-public-vftable":
             envelope(command, graphics_vftable(state))
         elif command == "get-pstate-global-freq-offset":
@@ -154,6 +161,7 @@ def main(args):
         elif command == "reset-public-vftable-offset":
             if not faults.get("stuck_curve"):
                 state["points"] = {}
+                state["memory_table"] = {}
             envelope(command, {"applied": True, "domain": "all"})
         elif command == "set-gpc-volt-lock":
             state["lock"] = int(rest[0])

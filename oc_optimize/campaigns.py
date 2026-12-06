@@ -327,9 +327,15 @@ def memory_units(args):
     nvoc_path, _ = resolve_tools(args.nvoc, args.stressor or args.nvoc)
     driver = Nvoc(nvoc_path, args.gpu)
     delta = driver.offsets()["memory"]
+    table = driver.memory_deltas()
+    # Measured on 617.42: Afterburner leaves the P0 P-state delta at 0 and
+    # programs the memory-domain V/F table (P0 point = highest index).
+    source = "P0 P-state delta"
+    if delta == 0 and table:
+        delta, source = table[max(table)], "memory-domain V/F table, P0 point"
     ratio = afterburner_mapping(delta, args.afterburner_offset)
     payload = {"at": utc_now(), "afterburner_offset_mhz": args.afterburner_offset, "nvapi_p0_delta_mhz": delta,
-               "nvapi_per_afterburner": ratio}
+               "nvapi_per_afterburner": ratio, "source": source, "memory_table_deltas": table}
     mode = "EMULATED" if driver.emulated else "HARDWARE_MEASURED"
     with journal(args.db) as db:
         save_result(db, "units", "memory-units", payload, {"gpu": driver.gpu.casefold(), "mode": mode})
