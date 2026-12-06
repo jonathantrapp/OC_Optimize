@@ -25,7 +25,8 @@ from .profiles import (
 )
 from .safety import ControlFailure, EmergencyStop, Envelope
 from .vf import VfConfig, characterize, eligible_points, interpolate, select_bins
-from .vram import VramConfig, afterburner_mapping, characterize_memory
+from .memtest import sha256 as memtest_sha256
+from .vram import VramConfig, afterburner_mapping, characterize_memory, screen_workloads, soak_workloads
 
 RESULTS = """CREATE TABLE IF NOT EXISTS hardware_result (
     id INTEGER PRIMARY KEY, campaign TEXT NOT NULL, kind TEXT NOT NULL, created TEXT NOT NULL, payload TEXT NOT NULL
@@ -107,6 +108,12 @@ def supervised_session(args, authorization, *, gate_required=True, references=("
     driver = Nvoc(nvoc_path, args.gpu, supervised=not stock_only, authorization=authorization, prefix=prefix)
     driver.arbiter.database = str(Path(args.db).resolve())
     envelope = envelope_from(args)
+    memtest_program = None
+    if getattr(args, "memtest_vulkan", None):
+        path = Path(args.memtest_vulkan).resolve()
+        if not path.is_file():
+            raise ScanError(f"memtest_vulkan not found: {path}")
+        memtest_program = (getattr(args, "_memtest_prefix", ()), path, memtest_sha256(path))
     # One controller per GPU across every database, held for the whole command.
     with driver.arbiter.session(), journal(args.db) as db:
         if latch := driver.arbiter.latched():
@@ -116,7 +123,8 @@ def supervised_session(args, authorization, *, gate_required=True, references=("
         try:
             session = HardwareSession(db, driver, stressor_path, envelope=envelope, events=events,
                                       driver_version=args.driver, stressor_prefix=prefix,
-                                      sleep=getattr(args, "_sleep", time.sleep))
+                                      sleep=getattr(args, "_sleep", time.sleep), memtest_program=memtest_program)
+            session.time_scale = float(getattr(args, "_time_scale", 1.0))
             if not getattr(args, "_no_watchdog", False):
                 idle = driver.status()
                 dog = HardwareWatchdog(driver, args.db, envelope, idle["power_limit_w"],
@@ -247,15 +255,19 @@ def vf_scan(args):
 def vram_scan(args):
     config = VramConfig(max_mhz=args.memory_max_mhz, min_mhz=args.memory_min_mhz, step_mhz=args.memory_step_mhz,
                         screen_seconds=args.screen_seconds, soak_minutes=args.soak_minutes,
-                        regression=args.regression_pct / 100, margin_mhz=args.margin_mhz, max_trials=args.max_trials)
+                        regression=args.regression_pct / 100, margin_mhz=args.margin_mhz, max_trials=args.max_trials,
+                        memtest=bool(getattr(args, "memtest_vulkan", None)))
     authorization = Authorization(memory_min_mhz=0, memory_max_mhz=config.max_mhz)
-    with supervised_session(args, authorization, references=("cuda", "vram")) as (session, gate, _):
+    references = ("cuda", "vram", "memtest") if config.memtest else ("cuda", "vram")
+    if not config.memtest:
+        print("No --memtest-vulkan: the VRAM scan checks integrity only, without a bandwidth regression check")
+    with supervised_session(args, authorization, references=references) as (session, gate, _):
         campaign = args.resume or uuid.uuid4().hex
         calibration = gate["memory_calibration"]
         sha = register_campaign(session.db, campaign, {
             "kind": "vram", "gpu": session.driver.gpu.casefold(), "driver_version": args.driver, "mode": session.mode,
             "binding": gate["binding"], "calibration": calibration, "authorization": asdict(authorization),
-            "config": asdict(config),
+            "config": asdict(config), "memtest_sha256": session.memtest[2] if session.memtest else None,
         }, resume=bool(args.resume))
         session.campaign_sha = sha
         completed = replay(session.db, campaign, ("vram-screen", "vram-soak"),
@@ -394,8 +406,8 @@ def vf_replay_check(config, bins, authorization):
 
 
 def vram_replay_check(config, authorization):
-    plans = {"vram-screen": (["vram"], config.screen_seconds),
-             "vram-soak": ([f"vram@{config.soak_minutes * 60}", "mixed@120"], config.screen_seconds)}
+    plans = {"vram-screen": (screen_workloads(config), config.screen_seconds),
+             "vram-soak": (soak_workloads(config), config.screen_seconds)}
 
     def check(record):
         workloads, seconds = plans[record["phase"]]

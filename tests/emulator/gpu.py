@@ -202,6 +202,6 @@ def unstable(state):
     stock = max((f for _, v, f in state["curve"] if v <= mv), default=freq)
     if freq > stock + headroom(state, mv):
         return "core"
-    if pstate == "P0" and load["kind"] in ("vram", "mixed", "vulkan") and state["offsets"]["memory"] > state["memory_max"]:
+    if pstate == "P0" and load["kind"] in ("vram", "mixed", "vulkan", "memtest") and state["offsets"]["memory"] > state["memory_max"]:
         return "memory"
     return None

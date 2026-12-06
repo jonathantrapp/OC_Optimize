@@ -21,5 +21,14 @@
 - Profiles: ≤60 MHz step enforced; validation no longer requires defaults equal to build time.
 - Emulator reproduces the measured behavior.
 
+7. Memory: OC Optimize's P0 memory delta write also fills memory-domain VF table rows 130 (P2) and 131 (P0). MSI Afterburner writes only those rows (P0 pstate delta stays 0); Afterburner +100 = +100 NVAPI MHz (1:1, `D:\OC-work\out\ab100-*.json`). Stock and rollback now require an empty memory table.
+8. CUDA Force P2 (NVIDIA profile default) caps any non-exempt CUDA process at P2 (6801 MHz), even with concurrent Vulkan. The stressor exe is exempt; Vulkan programs run P0.
+
+## Physical results so far
+- Gate (Stage A): passed, `local\gate-alpha7b.json`. Stock loaded peak 1075 mV; memory clock_ratio 0.999.
+- vf-1 (Stage B): 700/825/950/1075 mV all confirmed at +60 (the authorized max). `local\vf-alpha7-1.json`.
+- VRAM scan 2 rejected +50 as "throughput_regression" (0.31x): the stressor vram work rate is a randomized proxy (±5 % between identical runs, ~3x between 20 s and 60 s runs). Fixed: regression checks use memtest_vulkan bandwidth (`oc_optimize/memtest.py`, `--memtest-vulkan PATH`). Stock P0: 360 written + 382 checked GB/s; 30 s intervals repeat within 0.3 %. Without memtest the scan is integrity-only and says so.
+- memtest_vulkan's worker survives its parent: it runs in a job object (kill-on-close), stops with CTRL_BREAK, and the watchdog kills the process tree.
+
 ## Next action
-Full suite → local frozen build (`D:\OC-Alpha7-build\build.ps1`) → install (keep alpha.6 backup) → physical gate → vf-1 scan.
+Suite → build (`D:\OC-Alpha7-build\build.ps1`) → install → VRAM scan with `--memtest-vulkan %USERPROFILE%\Downloads\memtest_vulkan-v0.5.0.exe --memory-max-mhz 1200` → detailed V/F (Stage D) → profiles → validation → release.

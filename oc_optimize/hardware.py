@@ -27,7 +27,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from statistics import median
 
-from . import __version__, vfcurve
+from . import __version__, memtest, vfcurve
 from .model import ScanError
 from .nvoc import UPSTREAM, curve_deltas, utc_now
 from .safety import (
@@ -183,15 +183,28 @@ def verify_curve_rows(curve, baseline=None):
         raise ControlFailure(f"Inconsistent V/F point readback: {exc}") from None
 
 
-def verify_memory_table(driver):
-    """No offsets in the memory-domain V/F table, which OC Optimize never
-    writes but other tools (MSI Afterburner) do."""
+def verify_memory_table(driver, memory_mhz=0):
+    """Memory-domain V/F table consistent with the requested P0 memory offset.
+
+    Measured on GA104/617.42: OC Optimize's P0 memory write fills the table's
+    upper (P2 and P0) points with the same delta, like the core offset fills
+    the graphics table. MSI Afterburner programs only this table and leaves
+    the P0 P-state delta at 0. So at stock every row must be 0, and with an
+    offset every non-zero row and the P0 (highest) row must equal it.
+    """
     reader = getattr(driver, "memory_deltas", None)
     if reader is None:
         return
-    if changed := {index: mhz for index, mhz in reader().items() if mhz}:
-        raise ControlFailure(f"Memory-domain V/F table has offsets {changed} that OC Optimize did not write "
-                             "(another tool such as MSI Afterburner?). Reset it to 0 and retry.")
+    table = reader()
+    changed = {index: mhz for index, mhz in table.items() if mhz}
+    if not memory_mhz:
+        if changed:
+            raise ControlFailure(f"Memory-domain V/F table has offsets {changed} without a P0 memory offset "
+                                 "(another tool such as MSI Afterburner?). Reset it to 0 and retry.")
+        return
+    if table.get(max(table)) != memory_mhz or any(value != memory_mhz for value in changed.values()):
+        raise ControlFailure(f"Memory-domain V/F table {changed} does not match the requested P0 memory "
+                             f"offset {memory_mhz} MHz")
 
 
 def verify_stock(driver, baseline=None, envelope=None):
@@ -264,6 +277,8 @@ def parse_entry(entry, default_seconds):
     seconds = int(seconds) if seconds else default_seconds
     if not 3 <= seconds <= 3600:
         raise ValueError("Workload segments must last 3–3600 seconds")
+    if name != "idle" and seconds < WORKLOADS[name].min_seconds:
+        raise ValueError(f"The {name} workload needs at least {WORKLOADS[name].min_seconds} seconds")
     return name, seconds
 
 
@@ -316,7 +331,7 @@ def operating_point(samples, expect, configured=None, limit_w=None):
     # The native process may spend its last sample(s) in idle P8 while writing
     # the verdict. Require a contiguous P0 window and the same coverage used
     # for operating points. Never accept P2 or a transition inside that window.
-    if samples[0].get("workload") == "vram":
+    if samples[0].get("workload") in ("vram", "memtest"):
         p0 = [i for i, s in enumerate(loaded) if s.get("pstate") == "P0"]
         summary["p0_fraction"] = len(p0) / len(loaded)
         if (p0 and summary["p0_fraction"] >= IN_TARGET_FRACTION and p0[-1] - p0[0] + 1 == len(p0)
@@ -457,10 +472,13 @@ class HardwareSession:
     """One supervised controller bound to one GPU UUID and one journal."""
 
     def __init__(self, db, driver, stressor, *, envelope=None, events=None, watchdog=None,
-                 driver_version=EXPECTED_DRIVER, progress=print, sleep=time.sleep, stressor_prefix=()):
+                 driver_version=EXPECTED_DRIVER, progress=print, sleep=time.sleep, stressor_prefix=(),
+                 memtest_program=None):
         self.db = db
         self.driver = driver
         self.stressor = [*stressor_prefix, str(stressor)]
+        # Operator-supplied memtest_vulkan: (command prefix, path, sha256).
+        self.memtest = memtest_program
         self.envelope = envelope or Envelope()
         self.events = events or WindowsDriverEvents()
         self.watchdog = watchdog or NullWatchdog()
@@ -470,6 +488,7 @@ class HardwareSession:
         self.baseline = None
         self.cooldown_s = 240
         self.campaign_sha = None
+        self.time_scale = 1.0  # emulator tests only: memtest runs until stopped
 
     @property
     def mode(self):
@@ -518,7 +537,8 @@ class HardwareSession:
             curve=[asdict(point) for point in curve], idle=idle, factory_limit_w=idle["power_limit_w"],
         )
         for name in reference_workloads:
-            record = self.trial(TrialSpec("reference", "reference", (name,), seconds))
+            record = self.trial(TrialSpec("reference", "reference", (name,),
+                                          max(seconds, WORKLOADS[name].min_seconds + 5)))
             if record["outcome"] != "passed":
                 raise ControlFailure(f"Stock {name} reference did not pass: {record['fault']}")
             self.baseline.reference[name] = record["results"][name]
@@ -686,7 +706,7 @@ class HardwareSession:
         expected_lock = stock[spec.lock_point]["voltage_mv"] if spec.lock_point is not None else None
         if (lock is None) != (expected_lock is None) or (lock is not None and abs(lock - expected_lock) > .5):
             raise ControlFailure(f"Voltage lock readback {lock} mV differs from {expected_lock} mV")
-        verify_memory_table(self.driver)
+        verify_memory_table(self.driver, spec.memory_mhz)
         settings = self.driver.read("get-settings")
         self.guard()
         plane = protection_plane(settings)
@@ -717,13 +737,27 @@ class HardwareSession:
         with tempfile.TemporaryDirectory(prefix="oc-optimize-") as folder:
             temp = Path(folder)
             verdict_path = temp / "verdict.json"
-            command = [*self.stressor, *workload.command(self.driver.gpu, seconds, verdict_path)]
+            external = workload.program == "memtest"
+            if external:
+                if self.memtest is None:
+                    raise ControlFailure("The memtest workload needs --memtest-vulkan PATH")
+                prefix, path, digest = self.memtest
+                if memtest.sha256(path) != digest:
+                    raise ControlFailure("memtest_vulkan changed during the session")
+                command = [*prefix, str(path)]
+                record.setdefault("memtest_sha256", digest)
+            else:
+                command = [*self.stressor, *workload.command(self.driver.gpu, seconds, verdict_path)]
             deadline = time.monotonic() + seconds + 45
             started = time.monotonic()
+            stopping = False
             with (temp / "stdout.log").open("wb") as log, (temp / "stderr.log").open("wb") as err:
                 self.guard(record["id"])
-                process = subprocess.Popen(command, stdout=log, stderr=err, cwd=temp,
-                                           env={**os.environ, **workload.env})
+                if external:
+                    process = memtest.start(command, temp, log, err)
+                else:
+                    process = subprocess.Popen(command, stdout=log, stderr=err, cwd=temp,
+                                               env={**os.environ, **workload.env})
                 try:
                     # Arm with the pid, then re-check: a trip between process
                     # creation and arming must still stop this stressor.
@@ -732,6 +766,9 @@ class HardwareSession:
                     while process.poll() is None:
                         if time.monotonic() >= deadline:
                             raise CandidateFailure("Workload hung past its deadline")
+                        if external and not stopping and time.monotonic() - started >= seconds * self.time_scale:
+                            memtest.stop(process)
+                            stopping = True
                         self.guard(record["id"])
                         sample = self.sample(cursor)
                         sample["workload"] = workload.name
@@ -749,8 +786,10 @@ class HardwareSession:
                     raise
                 finally:
                     if process.poll() is None:
-                        process.kill()
+                        memtest.kill_tree(process.pid) if external else process.kill()
                         process.wait(timeout=10)
+                    if external:
+                        memtest.release(process)
                     if "native_failure" in record:
                         record["native_failure"].update(native_output(temp, command, process.returncode))
             try:
@@ -758,7 +797,8 @@ class HardwareSession:
                     raise DriverReset("New Windows display-driver reset event")
                 output = native_output(temp, command, process.returncode)
                 verdict = json.loads(verdict_path.read_text(encoding="utf-8")) if verdict_path.is_file() else None
-                metrics = evaluate(workload, verdict, output["stdout"] + "\n" + output["stderr"], process.returncode, seconds)
+                metrics = evaluate(workload, verdict, output["stdout"] + "\n" + output["stderr"], process.returncode,
+                                   seconds, gpu_name=self.baseline.fingerprint.get("name") if external else None)
             except BaseException:
                 record["native_failure"] = native_output(temp, command, process.returncode)
                 raise
@@ -780,7 +820,7 @@ class HardwareSession:
                                               for i, (mv, mhz) in enumerate(expect["curve"])]}
         summary, problem = operating_point(samples, expect, configured, self.baseline.factory_limit_w)
         record["operating"][workload.name] = summary
-        if workload.name == "vram" and spec.memory_mhz and summary.get("p0_memory_mhz") is None:
+        if workload.name in ("vram", "memtest") and spec.memory_mhz and summary.get("p0_memory_mhz") is None:
             raise ControlFailure(f"VRAM offset verification requires P0 throughout loaded samples: {summary}")
         if problem:
             raise problem[0](problem[1])

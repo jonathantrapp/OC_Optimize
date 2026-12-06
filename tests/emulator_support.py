@@ -14,6 +14,7 @@ import gpu  # noqa: E402
 PREFIX = (sys.executable, "-I", "-S")
 NVOC = HERE / "fake_nvoc.py"
 STRESSOR = HERE / "fake_stressor.py"
+MEMTEST = HERE / "fake_memtest.py"
 GPU = gpu.GPU
 
 

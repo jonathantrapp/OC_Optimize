@@ -145,6 +145,9 @@ def main(args):
             domain, value = rest[1], int(rest[4])
             if not faults.get("ignore_writes"):
                 state["offsets"][domain] = value
+                if domain == "memory":
+                    # Measured: the P0 memory write fills the P2 and P0 points.
+                    state["memory_table"] = {"130": value, "131": value} if value else {}
                 if domain == "core" and not faults.get("stuck_curve"):
                     # The core write refills the shared delta table (a stuck
                     # table ignores it like every other table write).

@@ -14,14 +14,21 @@ Until both are recorded, reports print NVAPI MHz only and mark any
 Afterburner equivalent as unverified.
 
 Detection. A probe fails on any CUDA validation/detector error, a stressor
-or Vulkan error, or a throughput regression: the memory work rate falling
+or Vulkan error, or a throughput regression: memtest_vulkan bandwidth falling
 more than ``regression`` below the best lower passing offset (GDDR6 error
 detection and replay can cost bandwidth before any error is visible).
+
+The regression check needs ``memtest`` (operator-supplied memtest_vulkan,
+whose P0 bandwidth repeats within 0.3 %). Without it the scan checks integrity
+only and says so: the stressor's ``vram`` work rate varies by +-5 % between
+identical stock runs and by up to 3x between runs of different length, so it
+must not decide regressions (alpha.7: it rejected a clean +50 MHz at 0.31x).
 """
 
 from dataclasses import dataclass
 
 from .hardware import TrialSpec
+from .memtest import MIN_SECONDS as MEMTEST_MIN_SECONDS
 from .model import ScanError
 from .nvoc import utc_now
 from .search import Bracket
@@ -38,6 +45,7 @@ class VramConfig:
     soak_minutes: int = 20
     margin_mhz: int = 50
     max_trials: int = 40
+    memtest: bool = False
 
     def __post_init__(self):
         ints = (self.max_mhz, self.min_mhz, self.step_mhz, self.margin_mhz, self.max_trials)
@@ -49,6 +57,8 @@ class VramConfig:
             raise ValueError("Use a 0–20 % regression threshold, 20–900 s screens and a 5–60 minute soak")
         if not 1 <= self.max_trials <= 500:
             raise ValueError("Use a memory trial budget of 1–500")
+        if self.memtest and self.screen_seconds < MEMTEST_MIN_SECONDS:
+            raise ValueError(f"memtest_vulkan bandwidth screens need at least {MEMTEST_MIN_SECONDS} s")
         Bracket(self.floor_mhz, self.max_mhz, self.step_mhz)  # rejects an empty probe grid
 
     @property
@@ -56,6 +66,15 @@ class VramConfig:
         """Lowest offset ever probed. Offset 0 is the stock reference workload
         (reported as ``baseline``), never a probe."""
         return max(self.min_mhz, self.step_mhz)
+
+
+def screen_workloads(config):
+    return ["vram", f"memtest@{config.screen_seconds}"] if config.memtest else ["vram"]
+
+
+def soak_workloads(config):
+    soak = [f"vram@{config.soak_minutes * 60}", "mixed@120"]
+    return soak + [f"memtest@{config.soak_minutes * 30}"] if config.memtest else soak
 
 
 def expected_clock(stock_mhz, offset, ratio):
@@ -77,9 +96,12 @@ def characterize_memory(session, config, campaign, calibration, completed=None, 
     if ratio is None or not .2 <= ratio <= 5:
         raise ScanError("Run hardware-integration-test first: the memory clock ratio is not calibrated")
     completed = completed or {}
-    # The stock reference is the throughput baseline for regression checks;
-    # it is not recorded in the bracket, so probing starts at the minimum.
-    rates = {0: primary_rate(reference)}
+    # The stock memtest reference is the throughput baseline for regression
+    # checks; it is not recorded in the bracket, so probing starts at the
+    # minimum. Without memtest there is no sound throughput check.
+    if config.memtest and "memtest" not in session.baseline.reference:
+        raise ScanError("A stock memtest_vulkan reference is required for the bandwidth check")
+    rates = {0: primary_rate(session.baseline.reference["memtest"])} if config.memtest else None
     floor = config.floor_mhz
     bracket = Bracket(floor, config.max_mhz, config.step_mhz, floor)
     log = []
@@ -97,19 +119,25 @@ def characterize_memory(session, config, campaign, calibration, completed=None, 
                 offset, workloads, seconds, campaign, phase, expected_clock(stock, offset, ratio)))
         return completed[key]
 
+    def bandwidth(record):
+        return primary_rate(record["results"]["memtest"]) if config.memtest else None
+
     while (offset := bracket.next()) is not None:
-        record = run(offset, "vram-screen", ("vram",), config.screen_seconds)
+        record = run(offset, "vram-screen", tuple(screen_workloads(config)), config.screen_seconds)
         entry = {"offset_mhz": offset, "trial": record["id"], "outcome": record["outcome"], "fault": record["fault"]}
-        if record["outcome"] == "passed":
-            rate = primary_rate(record["results"]["vram"])
+        if record["outcome"] == "passed" and rates is not None:
+            rate = bandwidth(record)
             best_lower = max(value for key, value in rates.items() if key < offset)
-            entry["work_rate_ratio"] = rate / rates[0]
+            entry["bandwidth_gbps"] = rate
+            entry["bandwidth_ratio"] = rate / rates[0]
             if rate < best_lower * (1 - config.regression):
                 entry["outcome"] = "throughput_regression"
                 bracket.record(offset, "fail")
             else:
                 rates[offset] = rate
                 bracket.record(offset, "pass")
+        elif record["outcome"] == "passed":
+            bracket.record(offset, "pass")
         elif record["outcome"] in ("unstable", "driver_reset"):
             bracket.record(offset, "fail")
         else:
@@ -129,12 +157,18 @@ def characterize_memory(session, config, campaign, calibration, completed=None, 
     decrement = max(config.margin_mhz, config.step_mhz)
     soak = soaked = None
     while candidate is not None:
-        record = run(candidate, "vram-soak", (f"vram@{config.soak_minutes * 60}", "mixed@120"), config.screen_seconds)
+        record = run(candidate, "vram-soak", tuple(soak_workloads(config)), config.screen_seconds)
         soak = {"offset_mhz": candidate, "trial": record["id"], "outcome": record["outcome"], "fault": record["fault"]}
-        if record["outcome"] == "passed":
+        if record["outcome"] == "passed" and rates is not None:
+            # A heat-soaked regression is a failure too (EDC replays grow hot).
+            soak["bandwidth_gbps"] = bandwidth(record)
+            soak["bandwidth_ratio"] = soak["bandwidth_gbps"] / rates[0]
+            if soak["bandwidth_gbps"] < rates[0] * (1 - config.regression):
+                soak["outcome"] = "throughput_regression"
+        if soak["outcome"] == "passed":
             soaked = candidate
             break
-        if record["outcome"] not in ("unstable", "driver_reset"):
+        if soak["outcome"] not in ("unstable", "driver_reset", "throughput_regression"):
             break
         candidate = on_grid(candidate - decrement)
     return {
@@ -142,7 +176,9 @@ def characterize_memory(session, config, campaign, calibration, completed=None, 
         "clock_ratio": ratio, "stock_memory_mhz": stock, "authorized": [config.min_mhz, config.max_mhz],
         "probes": log, "screened_stable_mhz": screened, "first_failed_mhz": bracket.ceiling,
         "coverage": bracket.status, "heat_soaked_mhz": soaked, "soak": soak, "margin_mhz": config.margin_mhz,
-        "baseline": {"offset_mhz": 0, "source": "stock reference workload (not a probe)", "rate": rates[0]},
+        "baseline": {"offset_mhz": 0, "source": "stock reference workload (not a probe)",
+                     "bandwidth_gbps": rates[0] if rates else None},
+        "throughput_check": "memtest_vulkan bandwidth" if rates else "none (integrity only: no memtest_vulkan)",
     }
 
 

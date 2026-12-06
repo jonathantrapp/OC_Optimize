@@ -136,6 +136,9 @@ def parser():
             command.add_argument("--screen-seconds", type=int, default=60)
             command.add_argument("--soak-minutes", type=int, default=20)
             command.add_argument("--regression-pct", type=float, default=1.5)
+        if name in ("hardware-vram-scan", "hardware-trial", "hardware-stock-test"):
+            command.add_argument("--memtest-vulkan", type=Path,
+                                 help="Operator-supplied memtest_vulkan executable: VRAM bandwidth and pattern checks")
         if name == "hardware-validate-profile":
             command.add_argument("--profile", type=Path, required=True)
             command.add_argument("--seconds", type=int, default=180)

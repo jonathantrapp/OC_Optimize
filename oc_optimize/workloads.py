@@ -13,12 +13,17 @@ Coverage and what each verdict can and cannot detect:
              and engine errors and reports FPS. It has no pixel-correctness
              check, so it cannot detect silent rendering artifacts.
 * ``mixed``  CUDA validation and the Vulkan render load concurrently.
+* ``memtest`` Optional operator-supplied memtest_vulkan (see ``memtest.py``):
+             Vulkan VRAM pattern test in P0. Throughput: median written +
+             checked GB/s per 30 s interval, repeatable within 0.3 %; the
+             only workload whose throughput is fit for VRAM regression checks.
 """
 
 import re
 from dataclasses import dataclass, field
 from statistics import median
 
+from . import memtest
 from .model import finite_number
 from .safety import CandidateFailure, ControlFailure
 
@@ -38,6 +43,8 @@ class Workload:
     verdict: bool = True
     graphics: bool = False
     description: str = ""
+    program: str = "stressor"
+    min_seconds: int = 3
 
     def command(self, gpu, seconds, verdict_path):
         args = ["--gpu-uuid", gpu[4:], "--duration", str(seconds), *self.arguments]
@@ -67,6 +74,8 @@ WORKLOADS = {
                        description="Vulkan graphics render load"),
     "mixed": Workload("mixed", (*CUDA_BASE, "--vulkan"), graphics=True,
                       description="CUDA validation with concurrent Vulkan rendering"),
+    "memtest": Workload("memtest", (), verdict=False, program="memtest", min_seconds=memtest.MIN_SECONDS,
+                        description="memtest_vulkan VRAM pattern test with P0 bandwidth"),
 }
 
 
@@ -129,10 +138,14 @@ def output_tail(clean, lines=12, limit=1500):
     return f"\n--- stressor output (last lines) ---\n{tail[-limit:]}" if tail else " (no stressor output)"
 
 
-def evaluate(workload, verdict, text, returncode, seconds):
+def evaluate(workload, verdict, text, returncode, seconds, gpu_name=None):
     """Return workload metrics or raise CandidateFailure/ControlFailure."""
     metrics = {"workload": workload.name}
     clean = ANSI.sub("", text)
+    if workload.program == "memtest":
+        # Its exit status after Ctrl+Break is not documented: the printed
+        # verdict and per-interval checks decide.
+        return {**metrics, **memtest.metrics(clean, gpu_name)}
     if "[FATAL] Vulkan" in clean or "[VulkanGfx] Thread crashed" in clean:
         raise CandidateFailure("Vulkan engine reported a device or render error")
     if workload.verdict:
@@ -157,8 +170,11 @@ def evaluate(workload, verdict, text, returncode, seconds):
 
 
 def primary_rate(metrics):
-    """A single comparable throughput number for regressions: the memory work
-    rate for VRAM workloads, TFLOPS for compute, FPS for graphics only."""
+    """A single comparable throughput number for regressions: memtest_vulkan
+    bandwidth, the memory work rate for VRAM workloads (a noisy proxy, not
+    used for VRAM regression checks), TFLOPS for compute, FPS for graphics."""
+    if metrics.get("workload") == "memtest":
+        return metrics["bandwidth_gbps"]
     if metrics.get("workload") == "vram" and metrics.get("work_rate"):
         return sum(metrics["work_rate"].values())
     if metrics.get("throughput_tflops"):

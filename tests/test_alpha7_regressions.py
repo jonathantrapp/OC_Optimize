@@ -5,6 +5,7 @@ on the physical card while single and combined point offsets, global P0 core
 offsets and voltage locks were applied at idle and then restored.
 """
 import json
+import os
 import unittest.mock
 import unittest
 from dataclasses import asdict, replace
@@ -355,6 +356,19 @@ class AfterburnerMemoryTableTests(unittest.TestCase):
         self.emu.update(memory_table={})
         verify_stock(driver)
 
+    def test_own_memory_offset_fills_the_table_and_is_accepted(self):
+        from oc_optimize.hardware import verify_memory_table
+        from oc_optimize.nvoc import Nvoc
+
+        # Readback from trial at 17:20:55 UTC: P0 memory +50 -> rows 130/131 +50.
+        self.emu.update(memory_table={"130": 50, "131": 50})
+        driver = Nvoc(NVOC, GPU, prefix=PREFIX)
+        verify_memory_table(driver, 50)
+        with self.assertRaisesRegex(ControlFailure, "without a P0 memory offset"):
+            verify_memory_table(driver, 0)
+        with self.assertRaisesRegex(ControlFailure, "does not match"):
+            verify_memory_table(driver, 100)
+
     def test_memory_units_reads_the_table(self):
         from argparse import Namespace
 
@@ -370,3 +384,90 @@ class AfterburnerMemoryTableTests(unittest.TestCase):
             payload = json.loads(db.execute("select payload from hardware_result where kind='memory-units'").fetchone()[0])
         self.assertEqual((payload["nvapi_per_afterburner"], payload["source"]),
                          (1.0, "memory-domain V/F table, P0 point"))
+
+
+class MemtestVulkanTests(unittest.TestCase):
+    """memtest_vulkan replaces the stressor work rate for VRAM regressions.
+    Fixture: v0.5.0 output captured at stock on the GA104 (100 s, Ctrl+Break)."""
+
+    def setUp(self):
+        self.text = (Path(__file__).parent / "fixtures/memtest-vulkan-ga104-stock.txt").read_text()
+
+    def test_stock_output_gives_repeatable_p0_bandwidth(self):
+        from oc_optimize import memtest
+        result = memtest.metrics(self.text, "NVIDIA GeForce RTX 3070")
+        self.assertEqual(result["intervals"], 3)  # the 1 s and 5 s warm-up reports are excluded
+        self.assertAlmostEqual(result["bandwidth_gbps"], 360.1 + 382.3, places=3)
+        self.assertLess(result["bandwidth_spread"], .003)
+
+    def test_errors_wrong_device_and_short_runs_are_refused(self):
+        from oc_optimize import memtest
+        bad = self.text.replace("no any errors, testing PASSed.", "memory/gpu ERRORS FOUND, testing finished.")
+        with self.assertRaises(CandidateFailure):
+            memtest.metrics(bad)
+        killed = self.text.replace("memtest_vulkan: no any errors, testing PASSed.",
+                                   "memtest_vulkan: early exit during init: Exit code of test process can't be "
+                                   "interpreted")
+        with self.assertRaises(CandidateFailure):
+            memtest.metrics(killed)
+        with self.assertRaisesRegex(ControlFailure, "only NVIDIA GPU"):
+            memtest.metrics(self.text.replace("Intel(R) UHD Graphics 770", "NVIDIA GeForce RTX 3060"))
+        with self.assertRaisesRegex(ControlFailure, "not the target"):
+            memtest.metrics(self.text, "NVIDIA GeForce RTX 4090")
+        short = "\n".join(line for line in self.text.splitlines() if "30.0" not in line)
+        with self.assertRaisesRegex(ControlFailure, "too briefly"):
+            memtest.metrics(short)
+
+    def test_stressor_work_rate_never_decides_a_vram_regression(self):
+        # Alpha.7 scan 2: +50 passed every integrity check but was rejected at
+        # 0.31x the stock work rate (a 60 s randomized mixture against a 20 s
+        # reference). Without memtest the scan checks integrity only.
+        from oc_optimize import vram
+        reference = {"workload": "vram", "work_rate": {"FP32": 1.0e9}}
+        probe = {"workload": "vram", "work_rate": {"FP32": 0.31e9}}
+        baseline = SimpleNamespace(reference={"vram": reference}, stock_memory_mhz=7001)
+        trials = []
+
+        def trial(spec):
+            trials.append(spec)
+            return {"id": f"t{len(trials)}", "outcome": "passed", "fault": None, "results": {"vram": probe}}
+
+        session = SimpleNamespace(baseline=baseline, trial=trial)
+        config = vram.VramConfig(max_mhz=100, step_mhz=50, soak_minutes=5)
+        result = vram.characterize_memory(session, config, "c", {"clock_ratio": 1.0}, progress=lambda _m: None)
+        self.assertEqual(result["screened_stable_mhz"], 100)
+        self.assertNotIn("throughput_regression", [p["outcome"] for p in result["probes"]])
+        self.assertTrue(result["throughput_check"].startswith("none"))
+        self.assertEqual(trials[0].workloads, ("vram",))
+        with self.assertRaises(ValueError):
+            vram.VramConfig(max_mhz=100, screen_seconds=30, memtest=True)
+
+    @unittest.skipUnless(os.name == "nt", "process groups and job objects are Windows-only")
+    def test_emulated_memtest_trial_stops_on_ctrl_break_and_measures(self):
+        from emulator_support import MEMTEST, STRESSOR, FakeEvents
+        from oc_optimize import memtest
+        from oc_optimize.hardware import TrialSpec, journal
+        from oc_optimize.nvoc import Authorization, Nvoc
+        from oc_optimize.safety import Envelope
+        emu = Emulator()
+        self.addCleanup(emu.close)
+        driver = Nvoc(NVOC, GPU, supervised=True, prefix=PREFIX,
+                      authorization=Authorization(memory_min_mhz=0, memory_max_mhz=200))
+        context = journal(emu.db)
+        db = context.__enter__()
+        self.addCleanup(context.__exit__, None, None, None)
+        session = HardwareSession(db, driver, STRESSOR, envelope=Envelope(), events=FakeEvents(emu.state),
+                                  stressor_prefix=PREFIX, sleep=lambda _s: None, progress=lambda *_a: None,
+                                  memtest_program=(PREFIX, MEMTEST, memtest.sha256(MEMTEST)))
+        session.cooldown_s = 0
+        session.time_scale = .01
+        session.establish(reference_workloads=("vram", "memtest"), seconds=10)
+        stock = session.baseline.reference["memtest"]["bandwidth_gbps"]
+        record = session.trial(TrialSpec("t", "memory", ("memtest",), 40, memory_mhz=140,
+                                         expect={"memory_mhz": 7141}))
+        self.assertEqual(record["outcome"], "passed", record["fault"])
+        self.assertAlmostEqual(record["results"]["memtest"]["bandwidth_gbps"] / stock, 1.02, places=3)
+        self.assertEqual(record["memtest_sha256"], memtest.sha256(MEMTEST))
+        self.assertIsNone(emu.read()["load"])
+        with self.assertRaisesRegex(ValueError, "at least 40"):
+            session.trial(TrialSpec("t", "memory", ("memtest",), 20, memory_mhz=50))

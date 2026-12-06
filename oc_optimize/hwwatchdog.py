@@ -21,13 +21,13 @@ latch persists until ``hardware-recover`` verifies stock.
 """
 
 import os
-import signal
 import sqlite3
 import time
 from contextlib import closing
 from multiprocessing import get_context
 
 from .arbiter import GpuArbiter, LockTimeout
+from .memtest import kill_tree
 from .nvoc import COMMAND_TIMEOUT_S, Nvoc, curve_deltas, utc_now
 from .safety import ControlFailure, Envelope, telemetry_fault
 
@@ -37,12 +37,8 @@ ROLLBACK_LOCK_WAIT_S = 2 * COMMAND_TIMEOUT_S + 5
 
 
 def _terminate(pid):
-    if not pid:
-        return
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except (OSError, ProcessLookupError):
-        pass
+    # The whole tree: memtest_vulkan's worker outlives its parent.
+    kill_tree(pid)
 
 
 def _journal(db_path, trial_id, detail):

@@ -1,0 +1,17 @@
+https://github.com/GpuZelenograd/memtest_vulkan v0.5.0 by GpuZelenograd
+To finish testing use Ctrl+C
+
+1: Bus=0x01:00 DevId=0x2484   8GB NVIDIA GeForce RTX 3070
+2: Bus=0x00:00 DevId=0x4680   16GB Intel(R) UHD Graphics 770
+
+    ...testing default device confirmed
+Standard 5-minute test of 1: Bus=0x01:00 DevId=0x2484   8GB NVIDIA GeForce RTX 3070
+      1 iteration. Passed  0.0256 seconds  written:    3.2GB 363.3GB/sec        checked:    6.5GB 390.8GB/sec
+     39 iteration. Passed  1.0022 seconds  written:  123.5GB 353.6GB/sec        checked:  247.0GB 378.3GB/sec
+    224 iteration. Passed  5.0229 seconds  written:  601.2GB 351.3GB/sec        checked: 1202.5GB 363.2GB/sec
+   1377 iteration. Passed 30.0057 seconds  written: 3747.2GB 360.2GB/sec        checked: 7494.5GB 382.3GB/sec
+   2530 iteration. Passed 30.0109 seconds  written: 3747.2GB 360.1GB/sec        checked: 7494.5GB 382.3GB/sec
+   3680 iteration. Passed 30.0013 seconds  written: 3737.5GB 359.5GB/sec        checked: 7475.0GB 381.3GB/sec
+
+memtest_vulkan: no any errors, testing PASSed.
+Closing in 3 seconds: 3... 2... 1...

@@ -15,7 +15,7 @@ from contextlib import closing
 from argparse import Namespace
 from unittest.mock import patch
 
-from emulator_support import GPU, NVOC, PREFIX, STRESSOR, Emulator, FakeEvents
+from emulator_support import GPU, MEMTEST, NVOC, PREFIX, STRESSOR, Emulator, FakeEvents
 
 from oc_optimize import campaigns, hwreport
 from oc_optimize.hardware import HardwareSession, TrialSpec, journal, recover
@@ -292,9 +292,9 @@ class CampaignTests(EmulatorCase):
         self.assert_stock()
 
         campaigns.vram_scan(self.emu.args(
-            memory_max_mhz=1200, memory_min_mhz=0, memory_step_mhz=50, screen_seconds=20, soak_minutes=5,
+            memory_max_mhz=1200, memory_min_mhz=0, memory_step_mhz=50, screen_seconds=40, soak_minutes=5,
             regression_pct=1.5, margin_mhz=50, max_trials=40, resume=None, out=self.emu.path / "vram.json",
-            _no_watchdog=True))
+            memtest_vulkan=MEMTEST, _memtest_prefix=PREFIX, _time_scale=.01, _no_watchdog=True))
         vram = json.loads((self.emu.path / "vram.json").read_text())
         # Synthetic truth: errors above 900, error-correction slowdown above 750.
         self.assertLessEqual(vram["screened_stable_mhz"], 900)
