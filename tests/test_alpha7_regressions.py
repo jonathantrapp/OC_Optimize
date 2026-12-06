@@ -1,0 +1,331 @@
+"""Regressions from the attended RTX 3070 FE V/F readback probes (alpha.7).
+
+The fixture holds full graphics V/F readbacks (numeric fields only) captured
+on the physical card while single and combined point offsets, global P0 core
+offsets and voltage locks were applied at idle and then restored.
+"""
+import json
+import unittest
+from dataclasses import asdict, replace
+from pathlib import Path
+from types import SimpleNamespace
+
+from emulator_support import GPU, NVOC, PREFIX, Emulator
+from oc_optimize import vfcurve
+from oc_optimize.hardware import (
+    PROTECTION_KEYS,
+    Baseline,
+    HardwareSession,
+    TrialSpec,
+    operating_point,
+    verify_curve_rows,
+)
+from oc_optimize.nvoc import VfPoint
+from oc_optimize.profiles import build_curve
+from oc_optimize.safety import CandidateFailure, ControlFailure, Inconclusive, Unrepresentable
+
+FIXTURE = json.loads((Path(__file__).parent / "fixtures/ga104-vf-normalization.json").read_text())
+EXPERIMENTS = {e["name"]: e for e in FIXTURE["experiments"]}
+
+
+def rows(table):
+    return [VfPoint(**dict(zip(FIXTURE["columns"], values, strict=True))) for values in table]
+
+
+def stock_cuda():
+    fixture = json.loads((Path(__file__).parent / "fixtures/ga104-stock-cuda.json").read_text())
+    return [[VfPoint(**dict(zip(fixture["columns"], values, strict=True))) for values in fixture[stage]]
+            for stage in ("before", "after")]
+
+
+class MeasuredNormalizationTests(unittest.TestCase):
+    def test_every_physical_readback_is_explained(self):
+        count = 0
+        for experiment in FIXTURE["experiments"]:
+            for stage in ("before", "after", "locked", "restored", "before_core_zero"):
+                if stage in experiment:
+                    with self.subTest(experiment=experiment["name"], stage=stage):
+                        verify_curve_rows(rows(experiment[stage]))
+                        count += 1
+        self.assertGreaterEqual(count, 100)
+
+    def test_original_825mv_failure_is_legitimate_flattening(self):
+        # Rows from failed trial 1de033283d0a4c7ebdccc2609f208c2a.
+        excerpt = [VfPoint(60, 825.0, 1680.0, 1650.0, 30.0), VfPoint(61, 831.25, 1680.0, 1665.0, 0.0),
+                   VfPoint(62, 837.5, 1680.0, 1680.0, 0.0)]
+        verify_curve_rows(excerpt)
+        after = rows(EXPERIMENTS["repeat_825_+30"]["after"])
+        verify_curve_rows(after)
+        self.assertEqual(vfcurve.normalized_rows(after), [61])
+
+    def test_positive_offset_beyond_step_lifts_lower_neighbour(self):
+        after = rows(EXPERIMENTS["825_+90"]["after"])
+        by_index = {p.index: p for p in after}
+        self.assertEqual((by_index[59].frequency_mhz, by_index[59].delta_mhz), (1680.0, 0.0))  # 1740 - 60
+        verify_curve_rows(after)
+
+    def test_negative_offset_clamped_by_lower_neighbour(self):
+        for name, index in (("850_-30", 64), ("825_-30", 60), ("837_-60_cross4", 62), ("950_-90", 80)):
+            after = rows(EXPERIMENTS[name]["after"])
+            point = next(p for p in after if p.index == index)
+            self.assertGreater(point.frequency_mhz, point.default_mhz + point.delta_mhz, name)
+            verify_curve_rows(after)
+
+    def test_unexplained_neighbour_changes_are_rejected(self):
+        after = rows(EXPERIMENTS["repeat_825_+30"]["after"])
+        i61 = next(i for i, p in enumerate(after) if p.index == 61)
+        i70 = next(i for i, p in enumerate(after) if p.index == 70)
+        variants = {
+            "neighbour raised further": replace(after[i61], frequency_mhz=1695.0),
+            "neighbour not flattened": replace(after[i61], frequency_mhz=1665.0),
+            "distant point moved with zero delta": replace(after[i70], frequency_mhz=after[i70].frequency_mhz + 15),
+        }
+        for label, row in variants.items():
+            curve = list(after)
+            curve[next(i for i, p in enumerate(curve) if p.index == row.index)] = row
+            with self.subTest(label), self.assertRaisesRegex(ControlFailure, "Unexplained V/F curve modification"):
+                verify_curve_rows(curve)
+        lifted = rows(EXPERIMENTS["825_+90"]["after"])
+        i59 = next(i for i, p in enumerate(lifted) if p.index == 59)
+        lifted[i59] = replace(lifted[i59], frequency_mhz=1695.0)
+        with self.assertRaisesRegex(ControlFailure, "Unexplained"):
+            verify_curve_rows(lifted)
+
+    def test_stock_frequencies_change_between_readbacks_with_zero_deltas(self):
+        before, after = stock_cuda()
+        verify_curve_rows(before)
+        verify_curve_rows(after)
+        self.assertGreater(sum(a.default_mhz != b.default_mhz for a, b in zip(before, after, strict=True)), 50)
+
+    def test_decreasing_default_plane_is_rejected(self):
+        before, _ = stock_cuda()
+        broken = list(before)
+        broken[80] = replace(broken[80], default_mhz=broken[79].default_mhz - 15,
+                             frequency_mhz=broken[79].default_mhz - 15)
+        with self.assertRaisesRegex(ControlFailure, "decreases"):
+            verify_curve_rows(broken)
+
+    def test_global_core_offset_fills_every_graphics_row(self):
+        for name, value in (("global+30", 30.0), ("global-30", -30.0)):
+            after = rows(EXPERIMENTS[name]["after"])
+            self.assertEqual({p.delta_mhz for p in after}, {value})
+            verify_curve_rows(after)
+
+    def test_core_and_point_offsets_share_one_delta_table(self):
+        # Core written after a point: the point offset is gone.
+        self.assertEqual({p.delta_mhz for p in rows(EXPERIMENTS["pt60+30_then_core+30"]["after"])}, {30.0})
+        # Point written after the core: its row is set, not added (30, not 60).
+        self.assertEqual({p.delta_mhz for p in rows(EXPERIMENTS["global+30_pt60+30"]["after"])}, {30.0})
+        # Zeroing the core afterwards clears every row, the point included.
+        self.assertEqual({p.delta_mhz for p in rows(EXPERIMENTS["core+30_pt60+30_then_core0"]["after"])}, {0.0})
+        with self.assertRaisesRegex(ValueError, "one delta table"):
+            TrialSpec("vf", "vf", ("cuda",), 10, core_mhz=15, points={60: 15})
+
+    def test_voltage_lock_does_not_change_the_reported_curve(self):
+        experiment = EXPERIMENTS["lock60_pt60+30"]
+        self.assertEqual(experiment["locked"], experiment["after"])
+        self.assertEqual(experiment["lock_mv"], 825.0)
+
+    def test_supporting_underclocks_make_a_negative_point_representable(self):
+        for name, index, offset in (("850_-30", 64, -30), ("837_-60_cross4", 62, -60), ("950_-90", 80, -90)):
+            before = rows(EXPERIMENTS[name]["before"])
+            writes = vfcurve.supporting_writes(before, index, offset)
+            self.assertTrue(all(value <= 0 for value in writes.values()))
+            predicted = dict(zip((p.index for p in before), vfcurve.predict(before, writes), strict=True))
+            point = next(p for p in before if p.index == index)
+            self.assertEqual(predicted[index], point.default_mhz + offset, name)
+        # A positive offset needs no supporting write.
+        before = rows(EXPERIMENTS["825_+90"]["before"])
+        self.assertEqual(vfcurve.supporting_writes(before, 60, 90), {60: 90})
+
+    def test_model_predicts_every_probe_from_programmed_deltas(self):
+        for experiment in FIXTURE["experiments"]:
+            after = rows(experiment["after"])
+            self.assertEqual(vfcurve.predict(after), [p.frequency_mhz for p in after], experiment["name"])
+
+
+class VerifyAppliedTests(unittest.TestCase):
+    """Programmed-plane checks with real readbacks."""
+
+    def session(self, curve, offsets=None, lock=None):
+        protection = dict.fromkeys(PROTECTION_KEYS, 0)
+        driver = SimpleNamespace(curve=lambda: curve, offsets=lambda: offsets or {"core": 0, "memory": 0},
+                                 lock_mv=lambda: lock, read=lambda _command: protection)
+        session = HardwareSession(None, driver, "stressor")
+        stock = rows(EXPERIMENTS["repeat_825_+30"]["before"])
+        session.baseline = Baseline({}, protection, [asdict(p) for p in stock], {}, 220.0)
+        return session
+
+    def test_flattened_neighbour_is_accepted_with_exact_programmed_deltas(self):
+        session = self.session(rows(EXPERIMENTS["lock60_pt60+30"]["locked"]), lock=825.0)
+        readback = session.verify_applied(TrialSpec("vf", "vf-point", (), 10, points={60: 30}, lock_point=60))
+        self.assertEqual(readback["lock_configured_mhz"], 1680.0)
+        self.assertEqual(readback["normalized_points"], [61])
+
+    def test_failed_and_partial_writes_are_control_failures(self):
+        stock = rows(EXPERIMENTS["repeat_825_+30"]["before"])
+        with self.assertRaisesRegex(ControlFailure, "readback is stock"):
+            self.session(stock).verify_applied(TrialSpec("vf", "vf-point", (), 10, points={60: 30}), initial=True)
+        block = rows(EXPERIMENTS["block_58..62_+30"]["after"])
+        spec = TrialSpec("vf", "vf", (), 10, points={58: 30, 59: 30, 60: 30, 61: 30, 62: 30, 63: 30})
+        with self.assertRaisesRegex(ControlFailure, "point 63: delta 0"):
+            self.session(block).verify_applied(spec)
+        wrong = [replace(p, delta_mhz=15.0, frequency_mhz=p.default_mhz + 15) if p.index == 60 else p
+                 for p in rows(EXPERIMENTS["825_+15"]["before"])]
+        with self.assertRaisesRegex(ControlFailure, "delta 15.0 MHz instead of 30"):
+            self.session(wrong).verify_applied(TrialSpec("vf", "vf-point", (), 10, points={60: 30}))
+
+    def test_clamped_lock_point_is_unrepresentable_not_unstable(self):
+        session = self.session(rows(EXPERIMENTS["850_-30"]["after"]), lock=850.0)
+        with self.assertRaises(Unrepresentable):
+            session.verify_applied(TrialSpec("vf", "vf-point", (), 10, points={64: -30}, lock_point=64))
+        self.assertTrue(issubclass(Unrepresentable, Inconclusive))
+
+    def test_global_offset_readback(self):
+        session = self.session(rows(EXPERIMENTS["global-30"]["after"]), offsets={"core": -30, "memory": 0})
+        self.assertEqual(session.verify_applied(TrialSpec("gate", "gate", (), 5, core_mhz=-30))["curve_core_mhz"], -30)
+
+
+class OperatingPointTests(unittest.TestCase):
+    def samples(self, clock, target, bits=8, power=83.0, n=28):
+        return [{"voltage_mv": 700.0, "clock_mhz": clock, "target_clock_mhz": target, "power_draw_w": power,
+                 "power_limit_w": 220.0, "performance_decrease": {"bits": bits}, "memory_clock_mhz": 6994.0,
+                 "pstate": "P0", "workload": "cuda"} for _ in range(n)]
+
+    def test_lock_reason_bit_and_effective_deficit_are_not_limits(self):
+        # Trial in campaign 0fbf8f77: 700 mV +15 MHz, 1303.8 of 1320 MHz, bits 8.
+        expect = {"voltage_mv": 700.0, "frequency_mhz": 1320.0}
+        summary, problem = operating_point(self.samples(1303.817, 1320.0), expect, (1320.0, 1320.0), 220.0)
+        self.assertIsNone(problem)
+        self.assertAlmostEqual(summary["effective_ratio"], .9877, places=3)
+
+    def test_stretching_and_power_limits(self):
+        expect = {"voltage_mv": 700.0, "frequency_mhz": 1320.0}
+        _, problem = operating_point(self.samples(1250.0, 1320.0), expect, (1320.0, 1320.0), 220.0)
+        self.assertIs(problem[0], CandidateFailure)
+        _, problem = operating_point(self.samples(1250.0, 1320.0, power=216.0), expect, (1320.0, 1320.0), 220.0)
+        self.assertIs(problem[0], Inconclusive)
+        _, problem = operating_point(self.samples(1250.0, 1260.0, bits=2), expect, (1320.0, 1320.0), 220.0)
+        self.assertIs(problem[0], Inconclusive)
+        self.assertIn("Unreachable", problem[1])
+
+    def test_temperature_drift_of_the_configured_point_is_not_a_failure(self):
+        # The default plane fell 15 MHz under load; the driver target followed it.
+        expect = {"voltage_mv": 700.0, "frequency_mhz": 1320.0}
+        _, problem = operating_point(self.samples(1295.0, 1305.0), expect, (1305.0, 1320.0), 220.0)
+        self.assertIsNone(problem)
+
+
+class ProfileStepTests(unittest.TestCase):
+    def test_profile_never_needs_the_driver_to_lift_a_point(self):
+        curve = rows(EXPERIMENTS["repeat_825_+30"]["before"])
+        recommendations = [{"index": p.index, "offset_mhz": 150 if p.index == 70 else 0, "source": "measured"}
+                           for p in curve]
+        built = build_curve(curve, recommendations, 1000, 0)
+        targets = [row["target_mhz"] for row in built]
+        self.assertTrue(all(b - a <= vfcurve.MAX_STEP_MHZ for a, b in zip(targets, targets[1:], strict=False)))
+        self.assertEqual(vfcurve.effective([row["default_mhz"] + row["offset_mhz"] for row in built]), targets)
+
+
+class EmulatedDriverTests(unittest.TestCase):
+    def setUp(self):
+        before = rows(EXPERIMENTS["repeat_825_+30"]["before"])
+        self.emu = Emulator(curve=[[p.index, p.voltage_mv, p.default_mhz] for p in before])
+        self.addCleanup(self.emu.close)
+
+    def test_emulator_reproduces_the_physical_readbacks(self):
+        from oc_optimize.nvoc import Authorization, Nvoc
+
+        driver = Nvoc(NVOC, GPU, supervised=True, prefix=PREFIX,
+                      authorization=Authorization(core_min_mhz=-30, core_max_mhz=30, point_min_mhz=-90,
+                                                  point_max_mhz=90, max_lock_mv=900))
+        for name in ("repeat_825_+30", "825_+90", "850_-30", "adj_60+30_61-15", "block_58..62_+30"):
+            for point, mhz in EXPERIMENTS[name]["points"].items():
+                driver.set_point_offset(int(point), mhz)
+            self.assertEqual([[p.index, p.voltage_mv, p.default_mhz, p.frequency_mhz, p.delta_mhz]
+                              for p in driver.curve()], EXPERIMENTS[name]["after"], name)
+            driver.reset_curve()
+        driver.set_point_offset(60, 30)
+        driver.set_offset("core", 30)
+        self.assertEqual({p.delta_mhz for p in driver.curve()}, {30.0})
+        driver.set_offset("core", 0)
+        self.assertEqual({p.delta_mhz for p in driver.curve()}, {0.0})
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class EmulatedCampaignTrialTests(unittest.TestCase):
+    """The production trial path on the measured GA104 curve (emulated card)."""
+
+    def setUp(self):
+        from emulator_support import STRESSOR, FakeEvents
+        from oc_optimize.hardware import journal
+        from oc_optimize.nvoc import Authorization, Nvoc
+        from oc_optimize.safety import Envelope
+
+        before = rows(EXPERIMENTS["repeat_825_+30"]["before"])
+        self.emu = Emulator(curve=[[p.index, p.voltage_mv, p.default_mhz] for p in before])
+        self.addCleanup(self.emu.close)
+        driver = Nvoc(NVOC, GPU, supervised=True, prefix=PREFIX,
+                      authorization=Authorization(point_min_mhz=-60, point_max_mhz=150, max_lock_mv=1000))
+        context = journal(self.emu.db)
+        db = context.__enter__()
+        self.addCleanup(context.__exit__, None, None, None)
+        self.session = HardwareSession(db, driver, STRESSOR, envelope=Envelope(), events=FakeEvents(self.emu.state),
+                                       stressor_prefix=PREFIX, sleep=lambda _s: None, progress=lambda *_a: None)
+        self.session.cooldown_s = 0
+        self.session.establish(reference_workloads=("cuda",), seconds=10)
+
+    def vf(self, index, offset):
+        from oc_optimize.vf import point_spec
+
+        point = next(p for p in self.session.driver.curve() if p.index == index)
+        return self.session.trial(point_spec(point, offset, ("cuda",), 10, None, "vf-screen"))
+
+    def test_positive_offset_that_flattens_neighbours_completes(self):
+        for offset in (30, 90):
+            record = self.vf(60, offset)
+            self.assertEqual(record["outcome"], "passed", record["fault"])
+            self.assertIn(61, record["readback"]["normalized_points"])
+            self.assertTrue(record["rollback_verified_at"])
+        self.assertIn(59, record["readback"]["normalized_points"])  # +90 lifts the lower neighbour too
+
+    def test_negative_offset_uses_supporting_underclocks(self):
+        record = self.vf(64, -30)
+        self.assertEqual(record["outcome"], "passed", record["fault"])
+        self.assertEqual(record["knobs"]["points"], {"64": -30})
+        self.assertTrue(record["knobs"]["support_points"])
+        self.assertTrue(all(v < 0 for v in record["knobs"]["support_points"].values()))
+        self.assertEqual(self.emu.read()["points"], {})
+
+
+class VramVerdictTests(unittest.TestCase):
+    """Stock VRAM reference of the first alpha.7 gate (trial 4ba5ef93...)."""
+
+    def setUp(self):
+        self.capture = json.loads((Path(__file__).parent /
+                                   "fixtures/ga104-vram-reference-minor-validations.json").read_text())
+
+    def test_minor_precision_validations_count_as_reference_checks(self):
+        from oc_optimize.workloads import WORKLOADS, evaluate
+
+        self.assertEqual(self.capture["verdict"]["precisions"][0]["validations"], 0)
+        metrics = evaluate(WORKLOADS["vram"], self.capture["verdict"], "\n".join(self.capture["log"]), 0, 20)
+        self.assertGreater(metrics["logged_validations"], 0)
+        self.assertGreater(metrics["elements_checked"], 0)
+
+    def test_a_failed_minor_precision_validation_fails_the_workload(self):
+        from oc_optimize.workloads import WORKLOADS, evaluate
+
+        log = self.capture["log"] + ["[BF16] validate | abs=9.9e0 | rel=9.9e3 | FAIL"]
+        with self.assertRaisesRegex(CandidateFailure, "reference validation failed"):
+            evaluate(WORKLOADS["vram"], self.capture["verdict"], "\n".join(log), 0, 20)
+
+    def test_no_checks_at_all_still_fails(self):
+        from oc_optimize.workloads import WORKLOADS, evaluate
+
+        log = [line for line in self.capture["log"] if "validate" not in line]
+        with self.assertRaisesRegex(CandidateFailure, "No reference computation checks ran"):
+            evaluate(WORKLOADS["vram"], self.capture["verdict"], "\n".join(log), 0, 20)

@@ -27,10 +27,13 @@ class StockReadbackTests(unittest.TestCase):
         self.assertNotEqual(point.index, 64)
         self.assertGreaterEqual(point.frequency_mhz - 30, lower.frequency_mhz)
         self.assertGreaterEqual(before[point.index].frequency_mhz - 30, before[lower.index].frequency_mhz)
-        # Row captured from the failed attended 850 mV trial.
+        # Row captured from the failed attended 850 mV trial: the driver lifts
+        # a lowered point to its lower neighbour (alpha.7 probes). That is
+        # legitimate normalization, explained by the readback itself.
         actual = VfPoint(64, 850, 1680, 1695, -30)
-        with self.assertRaisesRegex(ControlFailure, "Inconsistent V/F point"):
-            verify_curve_rows([after[63], actual, after[65]])
+        verify_curve_rows([after[63], actual, after[65]])
+        with self.assertRaisesRegex(ControlFailure, "Unexplained"):
+            verify_curve_rows([after[63], VfPoint(64, 850, 1695, 1695, -30), after[65]])
 
     def test_gate_refuses_a_gap_available_only_before_warmup(self):
         initial = [VfPoint(63, 843.75, 1680, 1680, 0), VfPoint(64, 850, 1710, 1710, 0)]

@@ -68,19 +68,18 @@ class TrialFaultTests(EmulatorCase):
         self.assertTrue(all(s["voltage_mv"] and s["clock_mhz"] for s in record["samples"]))
         self.assert_stock()
 
-    def test_coupled_core_and_point_offsets_are_read_back_and_rolled_back(self):
-        self.emu.update(coupled_core_curve=True)
+    def test_coupled_core_offset_is_read_back_and_rolled_back(self):
         session = self.session(references=())
-        point = session.baseline.curve[0]["index"]
-        record = session.trial(TrialSpec("trial", "combined", ("idle@3",), 3, core_mhz=-30, points={point: 15}))
+        record = session.trial(TrialSpec("trial", "core", ("idle@3",), 3, core_mhz=-30))
         self.assertEqual(record["outcome"], "passed")
         self.assertEqual(record["readback"]["offsets"], {"core": -30, "memory": 0})
         self.assertEqual(record["readback"]["curve_core_mhz"], -30)
-        self.assertEqual(record["readback"]["points"], {
-            str(row["index"]): -15 if row["index"] == point else -30 for row in session.baseline.curve
-        })
+        self.assertEqual(set(record["readback"]["points"].values()), {-30})
         self.assertIn("rollback_verified_at", record)
         self.assert_stock()
+        point = session.baseline.curve[0]["index"]
+        with self.assertRaisesRegex(ValueError, "one delta table"):
+            TrialSpec("trial", "combined", ("idle@3",), 3, core_mhz=-30, points={point: 15})
 
     def test_unstable_candidate_is_rejected_then_clean_baseline_is_verified(self):
         session = self.session()

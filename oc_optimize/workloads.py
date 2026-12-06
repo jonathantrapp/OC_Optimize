@@ -22,6 +22,10 @@ from statistics import median
 from .model import finite_number
 from .safety import CandidateFailure, ControlFailure
 
+# Reference validations the stressor logs per precision, including the minor
+# precisions (FP16/BF16/TF32) its kernel mixture picks, which the verdict's
+# per-precision rows do not count: "[FP16] validate | abs=... | rel=... | OK".
+VALIDATION = re.compile(r"^\[(\w+)\] validate \|.*\|\s*(\S+)\s*$", re.MULTILINE)
 FPS = re.compile(r"\[VKGFX-H\]\s+[\d.]+s\s+\|\s+([\d.]+)\s+fps")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -70,7 +74,13 @@ def fps_values(text):
     return [float(value) for value in FPS.findall(ANSI.sub("", text))]
 
 
-def validate_verdict(report, expected_duration):
+def logged_validations(clean):
+    """(passed, failed) reference validations in the stressor log."""
+    results = [status for _, status in VALIDATION.findall(clean)]
+    return sum(status == "OK" for status in results), [status for status in results if status != "OK"]
+
+
+def validate_verdict(report, expected_duration, logged_ok=0):
     """CUDA verdict to throughput metrics; raises CandidateFailure on errors."""
     try:
         if report["stressor"] != "cli-stressor-cuda-rs":
@@ -94,7 +104,9 @@ def validate_verdict(report, expected_duration):
                 raise CandidateFailure("Throughput unavailable")
         if report["result"] != "pass":
             raise CandidateFailure(f"Stressor verdict {report['result']} ({report.get('classification')})")
-        if sum(row["validations"] for row in results) == 0:
+        # A short VRAM run can validate only the mixture's minor precisions;
+        # those logged checks count. Zero checks of any kind is not a pass.
+        if sum(row["validations"] for row in results) + logged_ok == 0:
             raise CandidateFailure("No reference computation checks ran")
         if sum(row["detectors"]["elements_checked"] for row in results) == 0:
             raise CandidateFailure("No detector coverage")
@@ -126,7 +138,11 @@ def evaluate(workload, verdict, text, returncode, seconds):
     if workload.verdict:
         if verdict is None:
             raise CandidateFailure(f"Stressor produced no verdict (exit {returncode}){output_tail(clean)}")
-        metrics.update(validate_verdict(verdict, seconds))
+        passed, failed = logged_validations(clean)
+        if failed:
+            raise CandidateFailure(f"Stressor reference validation failed ({len(failed)}: {failed[:3]})")
+        metrics.update(validate_verdict(verdict, seconds, passed))
+        metrics["logged_validations"] = passed
     if workload.graphics:
         values = fps_values(clean)
         if not values:

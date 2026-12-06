@@ -362,9 +362,12 @@ class OperatingPointTests(unittest.TestCase):
         self.assertIs(problem[0], ControlFailure)
 
     def test_clock_stretching_is_instability_unless_limited(self):
+        # A 1.7% effective-clock deficit is normal on Ampere (alpha.7); 5% is stretching.
         _, problem = operating_point(self.samples(clock_mhz=1770.0), {"voltage_mv": 900.0, "frequency_mhz": 1800.0})
+        self.assertIsNone(problem)
+        _, problem = operating_point(self.samples(clock_mhz=1710.0), {"voltage_mv": 900.0, "frequency_mhz": 1800.0})
         self.assertIs(problem[0], CandidateFailure)
-        _, problem = operating_point(self.samples(clock_mhz=1770.0, performance_decrease="POWER"),
+        _, problem = operating_point(self.samples(clock_mhz=1710.0, performance_decrease="POWER"),
                                      {"voltage_mv": 900.0, "frequency_mhz": 1800.0})
         self.assertIs(problem[0], Inconclusive)
 

@@ -50,12 +50,15 @@ def status(state):
     clocks = {"Graphics": int(freq * 1000), "Memory": int(memory * 1000)}
     return {
         "pstate": pstate, "clocks": dict(clocks),
-        "effective_clocks": None if gpu.fault(state, "missing_clock") else dict(clocks),
+        # Measured: the loaded effective clock runs ~0.8% under the target.
+        "effective_clocks": None if gpu.fault(state, "missing_clock") else
+        {**clocks, "Graphics": int(freq * (gpu.EFFECTIVE_RATIO if load else 1) * 1000)},
         "voltage": voltage, "sensors": [[{"channel_type": 0, "target": "Gpu"}, core_c],
                                         [{"channel_type": 1, "target": "Gpu"}, core_c + 12]],
         "power_draw_w": round(min(draw, 219.0), 2),
         "power_limit_w": faults.get("load_power_limit_w", state["power_limit_w"]) if load else state["power_limit_w"],
-        "performance_decrease": "NONE", "vfp_locks": locks(state),
+        # Bit 8 (API triggered) accompanies every voltage lock on the real card.
+        "performance_decrease": {"bits": 8 if state["lock"] is not None else 0}, "vfp_locks": locks(state),
     }
 
 
@@ -72,13 +75,13 @@ def settings(state):
 
 
 def graphics_vftable(state):
-    core = state["offsets"]["core"] if state.get("coupled_core_curve") else 0
+    plane = gpu.deltas(state)
+    configured = {i: f for i, _, f in gpu.applied(state)}
     points = []
     for index, mv, stock in state["curve"]:
-        delta = core + state["points"].get(str(index), 0)
         points.append({"domain": "gpc", "index": index, "voltage_uv": int(mv * 1000),
-                       "frequency_khz": int((stock + delta) * 1000), "default_frequency_khz": int(stock * 1000),
-                       "delta_khz": delta * 1000})
+                       "frequency_khz": int(configured[index] * 1000), "default_frequency_khz": int(stock * 1000),
+                       "delta_khz": plane[index] * 1000})
     return {"domain": "gpc", "points": points}
 
 
@@ -135,11 +138,15 @@ def main(args):
             domain, value = rest[1], int(rest[4])
             if not faults.get("ignore_writes"):
                 state["offsets"][domain] = value
+                if domain == "core" and not faults.get("stuck_curve"):
+                    # The core write refills the shared delta table (a stuck
+                    # table ignores it like every other table write).
+                    state["core_fill"], state["points"] = value, {}
             envelope(command, {"applied": True, "offset_mhz": value})
         elif command == "set-public-vftable-point-offset":
             point, delta = int(rest[0]), int(rest[1])
             if not faults.get("ignore_writes"):
-                if delta:
+                if delta or state.get("core_fill"):
                     state["points"][str(point)] = delta
                 else:
                     state["points"].pop(str(point), None)

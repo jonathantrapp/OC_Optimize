@@ -27,7 +27,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from statistics import median
 
-from . import __version__
+from . import __version__, vfcurve
 from .model import ScanError
 from .nvoc import UPSTREAM, curve_deltas, utc_now
 from .safety import (
@@ -39,6 +39,7 @@ from .safety import (
     Envelope,
     Inconclusive,
     LimitStop,
+    Unrepresentable,
     classify,
     raise_for_telemetry,
 )
@@ -81,6 +82,17 @@ EXPECTED_DRIVER = "617.42"
 # readback is reported on a 6.25/12.5 mV grid.
 VOLTAGE_TOLERANCE_MV = 12.5
 CLOCK_TOLERANCE_MHZ = 15
+# NVAPI performance-decrease reasons that mean a power or thermal limit:
+# thermal (1), power control (2), insufficient power (16). Bit 8 is
+# "API triggered" and is set by our own voltage lock in every locked trial.
+LIMIT_REASON_BITS = 1 | 2 | 16
+# Board draw at or above this fraction of the enforced limit counts as power
+# limited (the reason bits stayed 0 at 218 W of 220 W on the RTX 3070 FE).
+POWER_LIMITED_FRACTION = .95
+# Ampere's measured effective clock runs below the driver target even when
+# stable (0.988-0.999 of target at 700-825 mV locks). Below this ratio the
+# clock is stretched.
+STRETCH_RATIO = .975
 MEMORY_TOLERANCE_MHZ = 20
 IN_TARGET_FRACTION = .8
 WARMUP_FRACTION = .25
@@ -146,10 +158,15 @@ class Baseline:
 
 
 def verify_curve_rows(curve, baseline=None):
-    """On GA104 the driver can move the default and configured clock together.
+    """Check one readback of the graphics V/F table.
 
-    Public VFP deltas come from a separate NVAPI table. Check both planes in
-    the same readback, with the original index/voltage topology when available.
+    The programmed deltas are checked by the caller. Here: the original
+    index/voltage topology, plausible values, a non-decreasing default plane
+    (it moves with temperature between readbacks, so it is not compared with
+    the baseline), and a configured plane that the measured driver
+    normalization (``vfcurve``) explains exactly from the same readback's
+    default and delta planes. Legitimate flattening of neighbouring points is
+    accepted; any other configured frequency is an unexplained modification.
     """
     if baseline is not None:
         expected = [(row["index"], row["voltage_mv"]) for row in baseline.curve]
@@ -157,10 +174,13 @@ def verify_curve_rows(curve, baseline=None):
         if expected != observed:
             raise ControlFailure(f"V/F point index/voltage topology changed: {observed} (expected {expected})")
     for i, p in enumerate(curve):
-        if (min(p.frequency_mhz, p.default_mhz, p.voltage_mv) <= 0 or
-                round((p.frequency_mhz - p.default_mhz) * 1000) != round(p.delta_mhz * 1000)):
+        if min(p.frequency_mhz, p.default_mhz, p.voltage_mv) <= 0:
             neighbors = [asdict(row) for row in curve[max(0, i - 1):i + 2] if row.index != p.index]
             raise ControlFailure(f"Inconsistent V/F point readback: {asdict(p)}; adjacent rows: {neighbors}")
+    try:
+        vfcurve.check_planes(curve)
+    except ControlFailure as exc:
+        raise ControlFailure(f"Inconsistent V/F point readback: {exc}") from None
 
 
 def verify_stock(driver, baseline=None, envelope=None):
@@ -211,6 +231,15 @@ class TrialSpec:
     campaign: str | None = None
     note: str | None = None
 
+    def __post_init__(self):
+        # Measured on GA104/617.42: the P0 core offset and the point offsets
+        # share one programmed-delta table. A core write overwrites every
+        # point and a point write sets its row absolutely, so a combined
+        # request cannot be represented or verified. Refuse it up front.
+        if self.core_mhz and any(self.points.values()):
+            raise ValueError("A P0 core offset cannot be combined with V/F point offsets: the driver keeps one "
+                             "delta table and the core write replaces every point offset")
+
     @property
     def experimental(self):
         return bool(self.core_mhz or self.memory_mhz or any(self.points.values()) or self.lock_point is not None)
@@ -232,8 +261,25 @@ def curve_target(curve, voltage):
     return max(eligible) if eligible else None
 
 
-def operating_point(samples, expect):
+def limited(sample, limit_w=None):
+    """Power or thermal limiting reported by the driver or seen in telemetry."""
+    reasons = sample.get("performance_decrease")
+    bits = reasons.get("bits") if isinstance(reasons, dict) else None
+    if isinstance(bits, int) and bits & LIMIT_REASON_BITS:
+        return True
+    if isinstance(reasons, str) and reasons.upper() in ("POWER", "THERMAL", "POWER_CONTROL", "THERMAL_PROTECTION"):
+        return True
+    limit = limit_w or sample.get("power_limit_w")
+    return bool(limit) and (sample.get("power_draw_w") or 0) >= POWER_LIMITED_FRACTION * limit
+
+
+def operating_point(samples, expect, configured=None, limit_w=None):
     """Summarize loaded samples after warm-up and test them against ``expect``.
+
+    ``configured`` is the (lowest, highest) configured frequency of the locked
+    point read back from the driver around the workload. The default plane
+    moves with temperature, so this live value, not the baseline default plus
+    offset, is what the driver is asked to run.
 
     Returns (summary, verdict) where verdict is None (in target), or a tuple
     (exception class, message).
@@ -249,7 +295,12 @@ def operating_point(samples, expect):
         if any(s.get("memory_clock_mhz") for s in loaded) else None,
         "peak_voltage_mv": max(s["voltage_mv"] for s in loaded),
         "pstates": sorted({str(s.get("pstate")) for s in loaded}),
+        "median_power_w": median(s["power_draw_w"] for s in loaded if s.get("power_draw_w") is not None)
+        if any(s.get("power_draw_w") is not None for s in loaded) else None,
+        "limited_fraction": sum(limited(s, limit_w) for s in loaded) / len(loaded),
     }
+    if any(s.get("target_clock_mhz") for s in loaded):
+        summary["median_target_mhz"] = median(s["target_clock_mhz"] for s in loaded if s.get("target_clock_mhz"))
     # The native process may spend its last sample(s) in idle P8 while writing
     # the verdict. Require a contiguous P0 window and the same coverage used
     # for operating points. Never accept P2 or a transition inside that window.
@@ -263,13 +314,17 @@ def operating_point(samples, expect):
             summary["p0_memory_mhz"] = median(loaded[i]["memory_clock_mhz"] for i in p0)
     if not expect:
         return summary, None
+    low, high = configured or (expect.get("frequency_mhz"),) * 2
+    if configured:
+        summary["configured_mhz"] = [low, high]
     # Over-limit readings fail on any single sample, warm-up included: a
     # median or an in-target fraction must never hide excessive clocks.
     if "frequency_mhz" in expect:
-        over = [s["clock_mhz"] for s in samples if s["clock_mhz"] > expect["frequency_mhz"] + CLOCK_TOLERANCE_MHZ]
+        ceiling = max(expect["frequency_mhz"], high)
+        over = [s["clock_mhz"] for s in samples if s["clock_mhz"] > ceiling + CLOCK_TOLERANCE_MHZ]
         if over:
             return summary, (ControlFailure, f"{len(over)} of {len(samples)} samples ran above the requested "
-                                             f"{expect['frequency_mhz']} MHz (peak {max(over)} MHz)")
+                                             f"{ceiling} MHz (peak {max(over)} MHz)")
     if "curve" in expect:
         over = [s for s in samples if (target := curve_target(expect["curve"], s["voltage_mv"])) is not None
                 and s["clock_mhz"] > target + CLOCK_TOLERANCE_MHZ]
@@ -291,18 +346,33 @@ def operating_point(samples, expect):
     in_target = [s for s in loaded if all(check(s) for check in checks)]
     summary["in_target_fraction"] = len(in_target) / len(loaded)
     if summary["in_target_fraction"] < IN_TARGET_FRACTION:
+        if summary["limited_fraction"] >= .5:
+            return summary, (Inconclusive, f"Unreachable: power/thermal limited ({summary['limited_fraction']:.0%} "
+                                           f"of samples) before reaching {expect} (measured {summary})")
         return summary, (Inconclusive, f"Only {summary['in_target_fraction']:.0%} of loaded samples ran at the "
                                        f"requested operating point {expect} (measured {summary})")
     if "frequency_mhz" in expect:
         clock = median(s["clock_mhz"] for s in in_target)
         summary["in_target_clock_mhz"] = clock
-        if clock < expect["frequency_mhz"] - CLOCK_TOLERANCE_MHZ:
-            limited = [s for s in in_target if s.get("performance_decrease") not in (None, "NONE", [], {}, 0, "")]
-            if len(limited) >= len(in_target) / 2:
-                return summary, (Inconclusive, f"Clock {clock} MHz held below {expect['frequency_mhz']} MHz by "
-                                               f"a reported power/thermal limit")
-            return summary, (CandidateFailure, f"Effective clock {clock} MHz stretched below the requested "
-                                               f"{expect['frequency_mhz']} MHz at the locked voltage")
+        held = [s for s in in_target if limited(s, limit_w)]
+        targets = [s["target_clock_mhz"] for s in in_target if s.get("target_clock_mhz")]
+        target = median(targets) if targets else low
+        summary["in_target_target_mhz"] = target
+        if target < low - CLOCK_TOLERANCE_MHZ:
+            if len(held) >= len(in_target) / 2:
+                return summary, (Inconclusive, f"Unreachable: driver target {target} MHz held below the configured "
+                                               f"{low} MHz by a power/thermal limit")
+            return summary, (Inconclusive, f"Driver target {target} MHz ran below the configured {low} MHz "
+                                           "without a reported limit; not evidence of stability or instability")
+        ratio = median(s["clock_mhz"] / s["target_clock_mhz"] for s in in_target if s.get("target_clock_mhz")) \
+            if targets else clock / low
+        summary["effective_ratio"] = round(ratio, 4)
+        if ratio < STRETCH_RATIO:
+            if len(held) >= len(in_target) / 2:
+                return summary, (Inconclusive, f"Effective clock {clock} MHz ({ratio:.1%} of target) under a "
+                                               "power/thermal limit")
+            return summary, (CandidateFailure, f"Effective clock {clock} MHz stretched to {ratio:.1%} of the "
+                                               f"{target} MHz target at the locked voltage")
     return summary, None
 
 
@@ -487,8 +557,6 @@ class HardwareSession:
                     continue
                 key = name if name not in record["results"] else f"{name}#{position}"
                 record["results"][key] = self.run_workload(record, WORKLOADS[name], spec, cursor, seconds=seconds)
-                if spec.experimental:
-                    self.verify_applied(spec, curve_core_mhz=record["readback"]["curve_core_mhz"])
             if self.events.cursor() != cursor:
                 raise DriverReset("New Windows display-driver reset event")
             record["outcome"] = "passed"
@@ -531,6 +599,15 @@ class HardwareSession:
 
     def apply(self, record, spec):
         curve = self.driver.curve()
+        if spec.lock_point is not None and spec.points.get(spec.lock_point, 0) < 0:
+            # A lowered point is lifted to any lower-voltage point still above
+            # it. Lower those (never raise) so the locked point is representable.
+            support = vfcurve.supporting_writes(curve, spec.lock_point, spec.points[spec.lock_point])
+            if extra := {k: v for k, v in support.items() if k not in spec.points}:
+                # ``knobs.points`` stays the request (campaign replay keys on
+                # it); the supporting underclocks are journaled separately.
+                spec.points = {**spec.points, **extra}
+                record["knobs"]["support_points"] = {str(k): v for k, v in extra.items()}
         writes = [(f"point:{point}", lambda point=point, mhz=mhz: self.driver.set_point_offset(point, mhz, curve))
                   for point, mhz in sorted(spec.points.items()) if mhz]
         writes += [(domain, lambda domain=domain, value=value: self.driver.set_offset(domain, value))
@@ -568,22 +645,32 @@ class HardwareSession:
             raise DriverReset("Candidate settings reverted to stock without a request (driver reset)")
         if offsets != {"core": spec.core_mhz, "memory": spec.memory_mhz}:
             raise ControlFailure(f"P0 offset readback {offsets} differs from the request")
-        # Some drivers fold the P0 core offset into every graphics V/F row.
-        # Require one consistent interpretation for the entire curve and trial.
+        # Programmed plane. Measured on GA104/617.42: one delta table; a P0
+        # core write fills every graphics row and a point write sets its row.
+        # Other drivers may keep the core offset out of the table, so accept
+        # either interpretation once and then hold it for the whole trial.
         candidates = (0, spec.core_mhz) if curve_core_mhz is None else (curve_core_mhz,)
+        mismatch = None
         for core_mhz in candidates:
-            for point in curve:
-                expected = core_mhz + spec.points.get(point.index, 0)
-                if point.delta_mhz != expected:
-                    break
-            else:
+            mismatch = next(((point, core_mhz + spec.points.get(point.index, 0)) for point in curve
+                             if point.delta_mhz != core_mhz + spec.points.get(point.index, 0)), None)
+            if mismatch is None:
                 curve_core_mhz = core_mhz
                 break
         else:
-            raise ControlFailure(f"V/F point readback does not match the requested curve (point {point.index}: "
-                                 f"delta {point.delta_mhz} MHz instead of {expected} MHz, "
-                                 f"frequency {point.frequency_mhz} MHz instead of "
-                                 f"{point.default_mhz + expected} MHz)")
+            point, expected = mismatch
+            raise ControlFailure(f"V/F point readback does not match the requested programmed deltas (point {point.index}: "
+                                 f"delta {point.delta_mhz} MHz instead of {expected} MHz)")
+        # Configured plane: exactly the driver's normalization of this readback.
+        verify_curve_rows(curve, self.baseline)
+        configured = None
+        if spec.lock_point is not None:
+            locked = next(p for p in curve if p.index == spec.lock_point)
+            configured = locked.frequency_mhz
+            if configured != locked.default_mhz + locked.delta_mhz:
+                raise Unrepresentable(f"Point {locked.index} ({locked.voltage_mv} mV) is normalized to {configured} MHz, "
+                                      f"not its requested {locked.default_mhz + locked.delta_mhz} MHz; the request is "
+                                      "not representable on the current curve")
         expected_lock = stock[spec.lock_point]["voltage_mv"] if spec.lock_point is not None else None
         if (lock is None) != (expected_lock is None) or (lock is not None and abs(lock - expected_lock) > .5):
             raise ControlFailure(f"Voltage lock readback {lock} mV differs from {expected_lock} mV")
@@ -594,7 +681,9 @@ class HardwareSession:
             if plane[key] != self.baseline.protection[key]:
                 raise ControlFailure(f"NVAPI protection plane changed during the trial: {key}")
         return {"points": {str(k): v for k, v in deltas.items()}, "offsets": offsets, "lock_mv": lock,
-                "curve_core_mhz": curve_core_mhz}
+                "curve_core_mhz": curve_core_mhz, "lock_configured_mhz": configured,
+                "normalized_points": vfcurve.normalized_rows(curve),
+                "configured_curve": [[p.voltage_mv, p.frequency_mhz] for p in curve]}
 
     def idle(self, record, seconds, spec, cursor):
         """Load-transition gap: settings must survive and telemetry stay valid."""
@@ -660,7 +749,23 @@ class HardwareSession:
             except BaseException:
                 record["native_failure"] = native_output(temp, command, process.returncode)
                 raise
-        summary, problem = operating_point(samples, spec.expect)
+        configured = None
+        expect = spec.expect
+        if spec.experimental and "readback" in record:
+            readback = self.verify_applied(spec, curve_core_mhz=record["readback"]["curve_core_mhz"])
+            record.setdefault("readbacks", []).append({k: readback[k] for k in ("lock_configured_mhz",
+                                                                                 "normalized_points")})
+            values = [r for r in (record["readback"].get("lock_configured_mhz"), readback["lock_configured_mhz"])
+                      if r is not None]
+            configured = (min(values), max(values)) if values else None
+            if expect and "curve" in expect:
+                # The default plane drifts with temperature: allow the higher
+                # of the planned and either live configured curve per point.
+                live = [record["readback"].get("configured_curve"), readback["configured_curve"]]
+                expect = {**expect, "curve": [(mv, max([mhz] + [c[i][1] for c in live if c and len(c) > i
+                                                                and c[i][0] == mv]))
+                                              for i, (mv, mhz) in enumerate(expect["curve"])]}
+        summary, problem = operating_point(samples, expect, configured, self.baseline.factory_limit_w)
         record["operating"][workload.name] = summary
         if workload.name == "vram" and spec.memory_mhz and summary.get("p0_memory_mhz") is None:
             raise ControlFailure(f"VRAM offset verification requires P0 throughout loaded samples: {summary}")

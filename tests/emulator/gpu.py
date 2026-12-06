@@ -16,6 +16,7 @@ STOCK_PEAK_MV = 1062.5
 IDLE_MV = 700.0
 P0_MEMORY = 7001.0
 P2_MEMORY = 6801.0
+EFFECTIVE_RATIO = float(os.environ.get("FAKE_EFFECTIVE_RATIO", ".992"))
 
 
 def default_curve():
@@ -94,9 +95,35 @@ def point(state, index):
     return next(p for p in state["curve"] if p[0] == index)
 
 
+def deltas(state):
+    """Programmed delta per point. Measured on GA104/617.42: one table; a P0
+    core write fills every row and a point write sets its row absolutely.
+    ``coupled_core_curve=False`` models a driver that keeps them separate."""
+    fill = state.get("core_fill", 0) if state.get("coupled_core_curve", True) else 0
+    return {i: state["points"].get(str(i), fill) for i, _, _ in state["curve"]}
+
+
+def normalize(raw, step=60):
+    """Driver normalization measured on the RTX 3070 FE: the smallest curve at
+    or above ``raw`` that never decreases and never rises more than ``step``
+    MHz between adjacent points. Implemented independently of the app."""
+    out = list(raw)
+    changed = True
+    while changed:  # relaxation to the least fixed point
+        changed = False
+        for i in range(1, len(out)):
+            if out[i] < out[i - 1]:
+                out[i], changed = out[i - 1], True
+            if out[i - 1] < out[i] - step:
+                out[i - 1], changed = out[i] - step, True
+    return out
+
+
 def applied(state):
-    """(index, mv, frequency) with point deltas applied."""
-    return [(i, mv, f + state["points"].get(str(i), 0)) for i, mv, f in state["curve"]]
+    """(index, mv, configured frequency) after the driver's normalization."""
+    plane = deltas(state)
+    raw = [f + plane[i] for i, _, f in state["curve"]]
+    return [(i, mv, f) for (i, mv, _), f in zip(state["curve"], normalize(raw))]
 
 
 def headroom(state, mv):
@@ -150,12 +177,13 @@ def operating(state):
     curve = applied(state)
     if state["lock"] is not None:
         _, mv, freq = next(p for p in curve if p[0] == state["lock"])
-        freq += state["offsets"]["core"]
+        if not state.get("coupled_core_curve", True):
+            freq += state["offsets"]["core"]
     elif load:
         reachable = [p for p in curve if p[1] <= STOCK_PEAK_MV]
         top = max(f for _, _, f in reachable)
         mv = min(v for _, v, f in reachable if f >= top)
-        freq = top + state["offsets"]["core"]
+        freq = top + (0 if state.get("coupled_core_curve", True) else state["offsets"]["core"])
     else:
         mv, freq = IDLE_MV, 210.0
     if not load:
