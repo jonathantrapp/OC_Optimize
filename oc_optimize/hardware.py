@@ -156,10 +156,11 @@ def verify_curve_rows(curve, baseline=None):
         observed = [(p.index, p.voltage_mv) for p in curve]
         if expected != observed:
             raise ControlFailure(f"V/F point index/voltage topology changed: {observed} (expected {expected})")
-    for p in curve:
+    for i, p in enumerate(curve):
         if (min(p.frequency_mhz, p.default_mhz, p.voltage_mv) <= 0 or
                 round((p.frequency_mhz - p.default_mhz) * 1000) != round(p.delta_mhz * 1000)):
-            raise ControlFailure(f"Inconsistent V/F point readback: {asdict(p)}")
+            neighbors = [asdict(row) for row in curve[max(0, i - 1):i + 2] if row.index != p.index]
+            raise ControlFailure(f"Inconsistent V/F point readback: {asdict(p)}; adjacent rows: {neighbors}")
 
 
 def verify_stock(driver, baseline=None, envelope=None):
