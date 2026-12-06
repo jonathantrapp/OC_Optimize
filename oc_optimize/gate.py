@@ -65,6 +65,27 @@ def check_gate(db, driver, stressor, driver_version, envelope):
     return gate
 
 
+def select_underclock_point(curve, baseline_rows, delta_mhz):
+    """Pick a gate probe whose requested clock fits above its lower-voltage neighbor
+    on both the session's stock curve and the current stock curve."""
+    baseline = {row["index"]: row["frequency_mhz"] for row in baseline_rows}
+    ordered = sorted(curve, key=lambda p: (p.voltage_mv, p.index))
+    candidates = []
+    for i, point in enumerate(ordered):
+        if i == 0 or not 650 <= point.voltage_mv <= 900:
+            continue
+        lower = ordered[i - 1]
+        if lower.voltage_mv == point.voltage_mv or (i + 1 < len(ordered) and ordered[i + 1].voltage_mv == point.voltage_mv):
+            continue
+        current_gap = point.frequency_mhz - lower.frequency_mhz
+        initial_gap = baseline[point.index] - baseline[lower.index]
+        if min(current_gap, initial_gap) >= -delta_mhz:
+            candidates.append((point, lower))
+    if not candidates:
+        raise ControlFailure(f"No stock V/F point in 650–900 mV has room for the {delta_mhz} MHz gate probe")
+    return min(candidates, key=lambda pair: abs(pair[0].voltage_mv - 850))
+
+
 def run_gate(session, stressor, driver_version, watchdog_factory, progress=print, out=None):
     driver = session.driver
     gate = {"id": uuid.uuid4().hex, "started": utc_now(), "mode": session.mode,
@@ -89,6 +110,16 @@ def run_gate(session, stressor, driver_version, watchdog_factory, progress=print
                               "seconds": round(time.monotonic() - started, 1)})
         return detail
 
+    def probe_index(name, delta):
+        _, current, _ = verify_stock(driver, session.baseline, session.envelope)
+        point, lower = select_underclock_point(current, session.baseline.curve, delta)
+        gate.setdefault("point_probes", {})[name] = {
+            "index": point.index, "voltage_mv": point.voltage_mv, "stock_mhz": point.frequency_mhz,
+            "requested_mhz": point.frequency_mhz + delta, "delta_mhz": delta,
+            "lower_index": lower.index, "lower_mhz": lower.frequency_mhz,
+        }
+        return point.index
+
     try:
         baseline = step("stock baseline and references", lambda: _references(session))
         curve = [p for p in driver.curve()]
@@ -96,18 +127,17 @@ def run_gate(session, stressor, driver_version, watchdog_factory, progress=print
         if not points:
             raise ControlFailure("No driver V/F point between 650 and 900 mV for the lock test")
         lock_point = min(points, key=lambda p: abs(p.voltage_mv - 800))
-        offset_point = min(points, key=lambda p: abs(p.voltage_mv - 850))
 
         step("V/F point offset round trip", lambda: _expect_pass(session.trial(TrialSpec(
-            "gate", "gate", ("idle@5",), 5, points={offset_point.index: -30}))))
+            "gate", "gate", ("idle@5",), 5, points={probe_index("round_trip", -30): -30}))))
         step("voltage-point lock under load", lambda: _expect_pass(session.trial(TrialSpec(
             "gate", "gate", ("vulkan@20",), 20, lock_point=lock_point.index,
             expect={"voltage_mv": lock_point.voltage_mv, "frequency_mhz": lock_point.default_mhz}))))
         step("P0 core offset round trip", lambda: _expect_pass(session.trial(TrialSpec(
             "gate", "gate", ("idle@5",), 5, core_mhz=-30))))
         calibration = step("memory unit calibration", lambda: _memory_units(session, baseline))
-        step("independent watchdog rollback", lambda: _watchdog(session, watchdog_factory, offset_point.index))
-        step("journal recovery", lambda: _recovery(session, offset_point.index))
+        step("independent watchdog rollback", lambda: _watchdog(session, watchdog_factory, probe_index("watchdog", -30)))
+        step("journal recovery", lambda: _recovery(session, probe_index("recovery", -15)))
         step("final verified stock readback", lambda: bool(verify_stock(driver, session.baseline, session.envelope)))
         stock_peak = max((s["voltage_mv"] for s in baseline["samples"]), default=None)
         gate.update({

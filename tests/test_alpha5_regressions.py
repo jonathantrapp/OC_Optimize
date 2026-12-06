@@ -6,6 +6,7 @@ from pathlib import Path
 
 from emulator_support import Emulator
 from oc_optimize import campaigns
+from oc_optimize.gate import select_underclock_point
 from oc_optimize.hardware import operating_point, verify_curve_rows
 from oc_optimize.nvoc import VfPoint
 from oc_optimize.safety import ControlFailure
@@ -19,6 +20,27 @@ def captures():
 
 
 class StockReadbackTests(unittest.TestCase):
+    def test_gate_selects_a_representable_underclock_on_both_measured_curves(self):
+        before, after = captures()
+        stock_rows = [vars(p) for p in before]
+        point, lower = select_underclock_point(after, stock_rows, -30)
+        self.assertNotEqual(point.index, 64)
+        self.assertGreaterEqual(point.frequency_mhz - 30, lower.frequency_mhz)
+        self.assertGreaterEqual(before[point.index].frequency_mhz - 30, before[lower.index].frequency_mhz)
+        # Row captured from the failed attended 850 mV trial.
+        actual = VfPoint(64, 850, 1680, 1695, -30)
+        with self.assertRaisesRegex(ControlFailure, "Inconsistent V/F point"):
+            verify_curve_rows([after[63], actual, after[65]])
+
+    def test_gate_refuses_a_gap_available_only_before_warmup(self):
+        initial = [VfPoint(63, 843.75, 1680, 1680, 0), VfPoint(64, 850, 1710, 1710, 0)]
+        warm = [initial[0], VfPoint(64, 850, 1695, 1695, 0)]
+        with self.assertRaisesRegex(ControlFailure, "No stock V/F point"):
+            select_underclock_point(warm, [vars(p) for p in initial], -30)
+        with self.assertRaisesRegex(ControlFailure, "No stock V/F point"):
+            select_underclock_point(initial, [vars(p) for p in warm], -30)
+        self.assertEqual(select_underclock_point(warm, [vars(p) for p in initial], -15)[0].index, 64)
+
     def test_real_stock_transition_through_reference_trial(self):
         before, after = captures()
         self.assertEqual(len(before), 127)
