@@ -235,6 +235,26 @@ class OperatingPointTests(unittest.TestCase):
         self.assertIsNone(problem)
 
 
+class SensorLimitTests(unittest.TestCase):
+    # Real readbacks, campaign 25-vfdiag: 875 mV point 68 at +105 MHz.
+    @staticmethod
+    def limits(y, value=90, x=23040, remove=False):
+        return [{"curve": {"points": [{"x": x, "y": y}, {"x": x, "y": y}, {"x": x, "y": 1500000}]},
+                 "remove_tdp_limit": remove, "value": value}]
+
+    def test_curve_derived_clock_may_follow_the_trial_offset(self):
+        from oc_optimize.hardware import sensor_limits_match
+        base = self.limits(1725000)
+        self.assertTrue(sensor_limits_match(base, self.limits(1785000), 105))
+        self.assertTrue(sensor_limits_match(base, self.limits(1725000), 0))
+        # More than the trial's own offset, or any protection field, still fails.
+        self.assertFalse(sensor_limits_match(base, self.limits(1785000), 45))
+        self.assertFalse(sensor_limits_match(base, self.limits(1785000, value=83), 105))
+        self.assertFalse(sensor_limits_match(base, self.limits(1785000, x=21248), 105))
+        self.assertFalse(sensor_limits_match(base, self.limits(1785000, remove=True), 105))
+        self.assertFalse(sensor_limits_match(base, base + base, 105))
+
+
 class ProfileStepTests(unittest.TestCase):
     def test_profile_never_needs_the_driver_to_lift_a_point(self):
         curve = rows(EXPERIMENTS["repeat_825_+30"]["before"])

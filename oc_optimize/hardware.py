@@ -301,6 +301,36 @@ def limited(sample, limit_w=None):
     return bool(limit) and (sample.get("power_draw_w") or 0) >= POWER_LIMITED_FRACTION * limit
 
 
+def sensor_limits_match(baseline, current, shift_mhz):
+    """Thermal sensor limits are unchanged except for driver-derived clocks.
+
+    GA104/617.42 reports a clock (kHz) beside each thermal-limit temperature
+    point and recomputes it from the V/F curve: raising 875 mV by +105 moved
+    1725000 to 1785000 while the 90 C limit stayed put. Temperatures, limit
+    values and flags must match exactly; each clock may move by at most the
+    trial's own largest programmed offset.
+    """
+    if not isinstance(baseline, list) or not isinstance(current, list) or len(baseline) != len(current):
+        return False
+    for old, new in zip(baseline, current):
+        if not isinstance(old, dict) or not isinstance(new, dict) or old.keys() != new.keys():
+            return False
+        if any(old[k] != new[k] for k in old if k != "curve"):
+            return False
+        old_points = (old.get("curve") or {}).get("points")
+        new_points = (new.get("curve") or {}).get("points")
+        if (old.get("curve") or {}).keys() != (new.get("curve") or {}).keys():
+            return False
+        if not isinstance(old_points, list) or not isinstance(new_points, list) or len(old_points) != len(new_points):
+            return old_points == new_points and old.get("curve") == new.get("curve")
+        for a, b in zip(old_points, new_points):
+            if a.keys() != b.keys() or any(a[k] != b[k] for k in a if k != "y"):
+                return False
+            if abs((b.get("y") or 0) - (a.get("y") or 0)) > shift_mhz * 1000:
+                return False
+    return True
+
+
 def operating_point(samples, expect, configured=None, limit_w=None):
     """Summarize loaded samples after warm-up and test them against ``expect``.
 
@@ -722,9 +752,13 @@ class HardwareSession:
         settings = self.driver.read("get-settings")
         self.guard()
         plane = protection_plane(settings)
+        shift = max([abs(v or 0) for v in deltas.values()] + [abs(curve_core_mhz or 0)])
         for key in ("voltage_boost", "sensor_limits", "power_limits", "overvolt"):
+            if key == "sensor_limits" and sensor_limits_match(self.baseline.protection[key], plane[key], shift):
+                continue
             if plane[key] != self.baseline.protection[key]:
-                raise ControlFailure(f"NVAPI protection plane changed during the trial: {key}")
+                raise ControlFailure(f"NVAPI protection plane changed during the trial: {key} "
+                                     f"(baseline {self.baseline.protection[key]}, now {plane[key]})")
         return {"points": {str(k): v for k, v in deltas.items()}, "offsets": offsets, "lock_mv": lock,
                 "curve_core_mhz": curve_core_mhz, "lock_configured_mhz": configured,
                 "normalized_points": vfcurve.normalized_rows(curve),
