@@ -1,0 +1,301 @@
+"""Main window: device bar, fault banner, navigation rail, pages, status bar
+(DESIGN.md 7)."""
+
+import os
+import time
+
+from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtWidgets import (QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMainWindow, QStackedWidget,
+                               QStatusBar, QVBoxLayout, QWidget)
+
+from . import theme
+from .pages.benchmarks import BenchmarksPage
+from .pages.curve import CurvePage
+from .pages.diagnostics import DiagnosticsPage
+from .pages.history import HistoryPage
+from .pages.monitor import MonitorPage
+from .pages.optimize import OptimizePage
+from .pages.profiles import ProfilesPage
+from .pages.stability import StabilityPage
+from .widgets.common import Badge, FaultBanner, StatusChip, label
+
+PAGES = (
+    ("Monitor", MonitorPage), ("Curve", CurvePage), ("Optimize", OptimizePage), ("Stability", StabilityPage),
+    ("Benchmarks", BenchmarksPage), ("Profiles", ProfilesPage), ("History", HistoryPage),
+    ("Diagnostics", DiagnosticsPage),
+)
+
+
+class DeviceBar(QWidget):
+    def __init__(self, session, parent=None):
+        super().__init__(parent)
+        self.setObjectName("DeviceBar")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setFixedHeight(theme.DEVICE_BAR_H)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(theme.MD, 0, theme.MD, 0)
+        row.setSpacing(theme.LG)
+        cap = session.capability
+        self.name = label(cap.name if cap else "No device", "section")
+        self.name.setAccessibleName("GPU")
+        self.support = StatusChip()
+        self.driver = label("", obj="Dim")
+        self.gate = StatusChip()
+        self.estop = StatusChip()
+        self.job = StatusChip()
+        self.badge = Badge(session.provenance)
+        for w in (self.name, self.support, self.driver, self.gate, self.estop, self.job):
+            row.addWidget(w)
+        row.addStretch(1)
+        self.session_label = label("", obj="Caption")
+        row.addWidget(self.session_label)
+        row.addWidget(self.badge)
+        self.session = session
+        self.refresh_identity()
+
+    def refresh_identity(self):
+        s, cap = self.session, self.session.capability
+        if cap is None:
+            self.support.set("fail", "Unreadable device")
+        elif cap.writes_allowed:
+            self.support.set("pass", "Validated target")
+        elif cap.level == "read-only":
+            self.support.set("warn", "Read-only")
+        else:
+            self.support.set("fail", "Unsupported")
+        if cap is not None:
+            self.support.setToolTip(cap.summary() + ("\n" + "\n".join(cap.warnings) if cap.warnings else ""))
+        self.driver.setText(f"Driver {cap.driver or '—'}" if cap else "")
+        self.session_label.setText("SIMULATED SESSION" if s.simulated else
+                                   ("EMULATED SESSION" if s.provenance.synthetic else "PHYSICAL GPU"))
+        p = theme.current()
+        self.session_label.setStyleSheet(f"color: {p.warn if s.provenance.synthetic else p.text_dim};")
+
+    def set_safety(self, state, job_running):
+        if state.error:
+            self.estop.set("fail", "Safety state unknown")
+        elif state.latched:
+            self.estop.set("latched", "E-stop LATCHED")
+        else:
+            self.estop.set("pass", "E-stop clear")
+        gate = state.gate
+        if gate is None:
+            self.gate.set("pending", "No gate")
+        elif gate["passed"]:
+            self.gate.set("pass", f"Gate passed {gate['created'][:10]}")
+        else:
+            self.gate.set("fail", "Gate failed")
+        self.job.set("running" if job_running else "pending", "Job running" if job_running else "Idle")
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, session, parent=None):
+        super().__init__(parent)
+        self.session = session
+        cap = session.capability
+        self.setWindowTitle(f"OC Optimize {session.version} — {cap.name if cap else 'no device'}"
+                            + (" — SIMULATED" if session.simulated else ""))
+        self.setMinimumSize(1100, 680)
+        root = QWidget()
+        root.setObjectName("Root")
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        self.device_bar = DeviceBar(session)
+        self.banner = FaultBanner()
+        self.banner.action.connect(self._banner_action)
+        outer.addWidget(self.device_bar)
+        outer.addWidget(self.banner)
+
+        middle = QHBoxLayout()
+        middle.setContentsMargins(0, 0, 0, 0)
+        middle.setSpacing(0)
+        self.nav = QListWidget()
+        self.nav.setObjectName("Nav")
+        self.nav.setFixedWidth(theme.NAV_W)
+        self.nav.setAccessibleName("Pages")
+        self.nav.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.stack = QStackedWidget()
+        self.pages = {}
+        for index, (name, cls) in enumerate(PAGES):
+            item = QListWidgetItem(name)
+            item.setToolTip(f"{name} (Ctrl+{index + 1})")
+            item.setSizeHint(QSize(theme.NAV_W, theme.TOOL_H))
+            self.nav.addItem(item)
+            page = cls(session, self)
+            self.pages[name] = page
+            self.stack.addWidget(page)
+            action = QAction(self)
+            action.setShortcut(QKeySequence(f"Ctrl+{index + 1}"))
+            action.triggered.connect(lambda _=False, i=index: self.nav.setCurrentRow(i))
+            self.addAction(action)
+        self.nav.currentRowChanged.connect(self._switch)
+        middle.addWidget(self.nav)
+        middle.addWidget(self.stack, 1)
+        outer.addLayout(middle, 1)
+        self.setCentralWidget(root)
+
+        status = QStatusBar()
+        status.setSizeGripEnabled(True)
+        self.status_job = QLabel("No job")
+        self.status_sample = QLabel("No samples")
+        self.status_journal = QLabel("")
+        self.status_res = QLabel("")
+        for w in (self.status_job, self.status_sample, self.status_journal):
+            status.addWidget(w)
+        status.addPermanentWidget(self.status_res)
+        self.setStatusBar(status)
+
+        stop = QAction("Stop job", self)
+        stop.setShortcut(QKeySequence("Ctrl+."))
+        stop.triggered.connect(self.stop_job)
+        self.addAction(stop)
+        refresh = QAction("Refresh", self)
+        refresh.setShortcut(QKeySequence("F5"))
+        refresh.triggered.connect(self.refresh_safety)
+        self.addAction(refresh)
+
+        session.poller.failed.connect(self._telemetry_failed)
+        session.poller.sampled.connect(self._telemetry_ok)
+        session.runner.started.connect(lambda spec: self._job_changed(spec, None))
+        session.runner.finished.connect(lambda spec, code, secs: self._job_changed(spec, code))
+        self.telemetry_lost = None
+
+        self.slow = QTimer(self)
+        self.slow.setTimerType(Qt.TimerType.VeryCoarseTimer)
+        self.slow.timeout.connect(self.refresh_safety)
+        self.slow.start(3000)
+        self.cpu_mark = (time.process_time(), time.monotonic())
+        self.nav.setCurrentRow(0)
+        self.refresh_safety()
+
+    # ---- navigation
+    def _switch(self, index):
+        self.stack.setCurrentIndex(index)
+        for i in range(self.stack.count()):
+            page = self.stack.widget(i)
+            if hasattr(page, "set_active"):
+                page.set_active(i == index)
+
+    def show_page(self, name):
+        self.nav.setCurrentRow([n for n, _ in PAGES].index(name))
+
+    # ---- safety state
+    def refresh_safety(self):
+        state = self.session.safety()
+        self.safety_state = state
+        self.device_bar.set_safety(state, self.session.runner.running)
+        self.status_journal.setText(f"Journal: {self.session.job_journal()}")
+        self._update_banner()
+        self._update_resources()
+        for page in self.pages.values():
+            if hasattr(page, "safety_changed"):
+                page.safety_changed(state)
+
+    def _update_banner(self):
+        state = self.safety_state
+        if state.error:
+            self.banner.show_fault("Safety state unknown.", state.error, "Open Diagnostics", "fail")
+        elif state.latched:
+            reason = state.latched.get("reason", "no reason recorded")
+            self.banner.show_fault("Emergency stop latched.",
+                                   f"{reason}. Experimental writes are refused until Recover verifies stock.",
+                                   "Open Diagnostics")
+        elif self.telemetry_lost:
+            self.banner.show_fault("Telemetry lost.", self.telemetry_lost, "Open Diagnostics", "fail")
+        elif state.pending:
+            self.banner.show_fault("Trial left pending.",
+                                   f"{len(state.pending)} trial(s) have no verified rollback. Run Recover before any "
+                                   "other hardware command.", "Open Diagnostics", "warn")
+        else:
+            self.banner.clear()
+
+    def _banner_action(self):
+        self.show_page("Diagnostics")
+
+    def _telemetry_failed(self, message, detail, lost):
+        if lost:
+            self.telemetry_lost = f"{message}: {detail}" if detail else message
+            self._update_banner()
+
+    def _telemetry_ok(self, sample):
+        if self.telemetry_lost:
+            self.telemetry_lost = None
+            self._update_banner()
+        self.status_sample.setText(f"Sample {time.strftime('%H:%M:%S')} · 2 Hz")
+
+    def _job_changed(self, spec, code):
+        if code is None:
+            self.status_job.setText(f"Running: {spec.title}")
+        else:
+            self.status_job.setText(f"{spec.title}: {'completed' if code == 0 else f'exit {code}'}")
+        self.refresh_safety()
+
+    def _update_resources(self):
+        cpu, wall = time.process_time(), time.monotonic()
+        last_cpu, last_wall = self.cpu_mark
+        self.cpu_mark = (cpu, wall)
+        share = 100 * (cpu - last_cpu) / max(1e-6, wall - last_wall) / (os.cpu_count() or 1)
+        rss = _rss_mb()
+        self.status_res.setText(f"App CPU {share:.1f} % · RAM {rss:.0f} MB" if rss else f"App CPU {share:.1f} %")
+
+    def stop_job(self):
+        if self.session.runner.running:
+            self.session.runner.request_stop()
+
+    # ---- lifecycle
+    def changeEvent(self, event):
+        if event.type() == event.Type.WindowStateChange:
+            if self.isMinimized():
+                self.session.poller.pause()
+            else:
+                self.session.poller.start()
+        super().changeEvent(event)
+
+    def closeEvent(self, event):
+        if self.session.runner.running:
+            from PySide6.QtWidgets import QMessageBox
+
+            answer = QMessageBox.warning(
+                self, "A backend job is running",
+                "Closing sends a stop request. The backend restores and verifies stock before it exits.\n\n"
+                "Close anyway?", QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+        self.slow.stop()
+        self.session.close()
+        super().closeEvent(event)
+
+
+def _rss_mb():
+    if os.name != "nt":
+        try:
+            import resource
+
+            return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+        except Exception:
+            return None
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+
+    counters = Counters()
+    counters.cb = ctypes.sizeof(Counters)
+    try:
+        psapi = ctypes.WinDLL("psapi")
+        kernel = ctypes.WinDLL("kernel32")
+        kernel.GetCurrentProcess.restype = wintypes.HANDLE
+        psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+        if psapi.GetProcessMemoryInfo(kernel.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+            return counters.WorkingSetSize / (1024 * 1024)
+    except OSError:
+        return None
+    return None

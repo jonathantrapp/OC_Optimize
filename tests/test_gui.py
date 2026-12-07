@@ -1,0 +1,333 @@
+"""Desktop GUI: services, safety wiring and an offscreen smoke test.
+
+Skipped when PySide6 is not installed (the backend suite stays
+standard-library only). The job tests run the real backend through the GUI's
+job host against the emulator: they check that the GUI cannot start a write
+without supervision, that a read-only GPU blocks writes, and that a GUI stop
+request ends a scan with verified stock and no pending trial.
+"""
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import closing
+from pathlib import Path
+
+try:
+    import PySide6  # noqa: F401
+    HAVE_QT = True
+except ImportError:
+    HAVE_QT = False
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+ROOT = Path(__file__).resolve().parents[1]
+SCALE_ENV = "OC_OPTIMIZE_EMULATOR_TIME_SCALE"
+
+
+def _app():
+    from PySide6.QtWidgets import QApplication
+
+    from oc_optimize_gui import theme
+
+    app = QApplication.instance() or QApplication([])
+    theme.apply(app)
+    return app
+
+
+@unittest.skipUnless(HAVE_QT, "PySide6 not installed")
+class ProvenanceAndDeviceTests(unittest.TestCase):
+    def test_provenance_never_upgrades_unknown_modes(self):
+        from oc_optimize_gui.provenance import Provenance, from_mode, from_record
+
+        self.assertIs(from_mode("HARDWARE_MEASURED"), Provenance.MEASURED)
+        self.assertIs(from_mode("EMULATED"), Provenance.EMULATED)
+        self.assertIs(from_mode("whatever"), Provenance.SIMULATED)
+        self.assertIs(from_record("HARDWARE_MEASURED", passed=True), Provenance.VALIDATED)
+        self.assertIs(from_record("EMULATED", passed=True), Provenance.EMULATED)
+        self.assertIs(from_record("HARDWARE_MEASURED", passed="yes"), Provenance.MEASURED)
+
+    def test_simulated_device_stays_inside_its_power_limit_and_curve(self):
+        from oc_optimize_gui.services.device import SimulatedDevice
+
+        t = [0.0]
+        device = SimulatedDevice(scenario="benchmark", clock=lambda: t[0])
+        top = max(p.frequency_mhz for p in device.curve() if p.voltage_mv <= 1075)
+        for _ in range(400):
+            t[0] += .5
+            s = device.sample()
+            self.assertLessEqual(s.power_w, 220.4)
+            self.assertLessEqual(s.target_mhz, top)
+            self.assertLessEqual(s.voltage_mv, 1075)
+        self.assertIn("power", s.limits)
+        self.assertGreater(s.core_c, 60)
+        device.set_scenario("idle")
+        t[0] += .5
+        self.assertEqual(device.sample().pstate, "P8")
+        with self.assertRaises(ValueError):
+            device.set_scenario("nope")
+
+    def test_limit_reasons_accept_the_cli_dict_and_bare_bits(self):
+        from oc_optimize_gui.services.device import limit_reasons, sample_from_status
+
+        self.assertEqual(limit_reasons({"bits": 3}), ("thermal", "power"))
+        self.assertEqual(limit_reasons(16), ("power-supply",))
+        for junk in (None, {}, {"bits": "8"}, True, "2"):
+            self.assertEqual(limit_reasons(junk), ())
+        s = sample_from_status({"clock_mhz": 1900.0, "power_draw_w": 210.0, "performance_decrease": {"bits": 2}}, 3.0)
+        self.assertEqual((s.t, s.clock_mhz, s.power_w, s.limits), (3.0, 1900.0, 210.0, ("power",)))
+
+    def test_profiles_match_only_the_stock_table_they_were_made_on(self):
+        from pathlib import Path as P
+
+        from oc_optimize_gui.services.device import load_stock_curve
+        from oc_optimize_gui.services.profiles import ProfileEntry, fits_curve
+
+        stock = [(p.voltage_mv, p.frequency_mhz) for p in load_stock_curve()]
+
+        def entry(shift_low, shift_all=0):
+            return ProfileEntry(P("x.json"), {"points": [
+                {"voltage_mv": mv, "default_mhz": f + shift_all + (shift_low if mv < 600 else 0), "target_mhz": f}
+                for mv, f in stock]})
+
+        self.assertTrue(fits_curve(entry(0), stock))
+        self.assertTrue(fits_curve(entry(-75), stock))  # hot capture: low bins drop, median unchanged
+        self.assertFalse(fits_curve(entry(0, shift_all=-300), stock))  # another board
+        self.assertFalse(fits_curve(entry(0), [(mv + 3, f) for mv, f in stock]))  # different voltage grid
+        self.assertFalse(fits_curve(ProfileEntry(P("y.json"), {}), stock))
+
+    def test_presets_classify_other_boards_read_only(self):
+        from oc_optimize_gui.services.device import PRESETS, SimulatedDevice
+
+        levels = {key: SimulatedDevice(preset=key).capability.level for key in PRESETS}
+        self.assertEqual(levels.pop("rtx3070-fe"), "validated")
+        self.assertEqual(set(levels.values()), {"read-only"})
+
+
+@unittest.skipUnless(HAVE_QT, "PySide6 not installed")
+class JournalReaderTests(unittest.TestCase):
+    def test_reader_summarizes_without_parsing_samples_and_is_read_only(self):
+        from oc_optimize.hardware import journal
+        from oc_optimize_gui.provenance import Provenance
+        from oc_optimize_gui.services.journal import JournalReader
+
+        with tempfile.TemporaryDirectory() as folder:
+            db = Path(folder) / "j.sqlite3"
+            record = {"id": "t1", "created": "2026-12-07T10:00:00+00:00", "kind": "vf-point", "phase": "vf-screen",
+                      "outcome": "passed", "mode": "HARDWARE_MEASURED", "duration_s": 30, "note": "875 mV bin",
+                      "knobs": {"core_mhz": 0, "lock_point": 68, "memory_mhz": 0, "points": {"68": 15}},
+                      "workloads": ["cuda"], "samples": [{"t": 0.5, "clock_mhz": 1700.0}]}
+            with journal(db) as connection:
+                connection.execute("INSERT INTO hardware_trial (id, gpu, state, record) VALUES (?,?,?,?)",
+                                   ("t1", "gpu-x", "completed", json.dumps(record)))
+                connection.commit()
+            reader = JournalReader(db)
+            rows = reader.trials()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0].knob_text(), "lock pt 68, 1 pts +15")
+            self.assertIs(rows[0].provenance, Provenance.MEASURED)
+            self.assertEqual(reader.trial("t1")["samples"][0]["clock_mhz"], 1700.0)
+            self.assertEqual(reader.pending(), [])
+            with self.assertRaises(sqlite3.OperationalError):
+                with reader._connect() as c:
+                    c.execute("DELETE FROM hardware_trial")
+
+
+@unittest.skipUnless(HAVE_QT, "PySide6 not installed")
+class SafetyWiringTests(unittest.TestCase):
+    def setUp(self):
+        self.app = _app()
+        self.folder = tempfile.TemporaryDirectory()
+        self.work = Path(self.folder.name)
+
+    def tearDown(self):
+        self.folder.cleanup()
+
+    def session(self, preset="rtx3070-fe"):
+        from oc_optimize_gui.session import simulated_session
+
+        s = simulated_session(preset, work=self.work)
+        self.addCleanup(s.close)
+        return s
+
+    def test_write_specs_need_supervision_and_hardware_specs_cannot_use_the_emulator(self):
+        from oc_optimize_gui.provenance import Provenance
+        from oc_optimize_gui.services.commands import Commands, VfParams
+        from oc_optimize_gui.services.jobs import JobSpec
+
+        s = self.session()
+        spec = Commands(s).vf_scan(VfParams())
+        self.assertEqual(spec.argv[:3], ["--db", str(s.job_journal()), "hardware-vf-scan"])
+        self.assertIs(spec.provenance, Provenance.EMULATED)
+        with self.assertRaisesRegex(ValueError, "supervision"):
+            spec.validate()
+        spec.supervise()
+        spec.validate()
+        bad = JobSpec("x", "hardware-trial", ["--supervised"], Provenance.MEASURED, emulated_dir=self.work)
+        with self.assertRaisesRegex(ValueError, "cannot use the emulator"):
+            bad.validate()
+
+    def test_read_only_gpu_blocks_every_write_before_any_dialog(self):
+        from unittest import mock
+
+        from oc_optimize_gui.services.commands import Commands
+        from oc_optimize_gui.widgets import jobs
+
+        s = self.session("rtx4070")
+        self.assertFalse(s.writes_allowed)
+        self.assertIn("read-only", s.write_block_reason())
+        with mock.patch("PySide6.QtWidgets.QMessageBox.warning") as warning, \
+                mock.patch.object(jobs, "ConfirmJob") as dialog:
+            self.assertFalse(jobs.confirm_and_run(None, s, Commands(s).gate()))
+            warning.assert_called_once()
+            dialog.assert_not_called()
+        self.assertFalse(s.runner.running)
+
+    def test_main_window_renders_every_page_offscreen(self):
+        from oc_optimize_gui.main_window import PAGES, MainWindow
+
+        for preset in ("rtx3070-fe", "rtx4070"):
+            s = self.session(preset)
+            t = [0.0]
+            s.device.clock = lambda: t[0]
+            for _ in range(60):
+                t[0] += .5
+                s.buffer.append(s.device.sample())
+            window = MainWindow(s)
+            window.resize(1280, 760)
+            window.show()
+            for index in range(len(PAGES)):
+                window.nav.setCurrentRow(index)
+                self.app.processEvents()
+                self.assertFalse(window.grab().isNull())
+            optimize = window.pages["Optimize"]
+            enabled = optimize.step_buttons["gate"].isEnabled()
+            self.assertEqual(enabled, preset == "rtx3070-fe")
+            window.close()
+
+    def test_benchmark_comparison_excludes_holds_that_did_not_pass(self):
+        from oc_optimize.hardware import journal
+        from oc_optimize_gui.pages.benchmarks import BenchmarksPage
+
+        db = self.work / "b.sqlite3"
+        loaded = [{"clock_mhz": 1900.0, "power_draw_w": 200.0}] * 5
+        with journal(db) as connection:
+            for i, (outcome, note, clock) in enumerate((("passed", "benchmark hold: stock", 1800.0),
+                                                        ("passed", "benchmark hold: fast", 1950.0),
+                                                        ("driver_reset", "benchmark hold: crashy", 2100.0))):
+                record = {"id": str(i), "created": f"2026-12-07T1{i}:00:00+00:00", "kind": "profile",
+                          "phase": "benchmark-hold", "outcome": outcome, "mode": "HARDWARE_MEASURED", "note": note,
+                          "samples": [dict(s, clock_mhz=clock) for s in loaded]}
+                connection.execute("INSERT INTO hardware_trial (id, gpu, state, record) VALUES (?,?,?,?)",
+                                   (str(i), "gpu-x", "completed", json.dumps(record)))
+            connection.commit()
+        s = self.session()
+        s.journals = {"test": db}
+        page = BenchmarksPage(s)
+        page.set_active(True)
+        self.assertEqual(page.model.rowCount(), 3)
+        self.assertEqual(sorted(r[0] for r in page.bars.rows), ["fast", "stock"])
+        self.assertIn("1 run(s) that did not pass excluded", page.chart_panel.title.text())
+
+    def test_history_page_shows_a_trial_and_its_telemetry(self):
+        from oc_optimize.hardware import journal
+        from oc_optimize_gui.pages.history import HistoryPage
+
+        db = self.work / "h.sqlite3"
+        timed = {"id": "a", "created": "2026-12-07T10:00:00+00:00", "kind": "vf-point", "phase": "vf-screen",
+                 "outcome": "rejected", "fault": "clock dropped", "mode": "HARDWARE_MEASURED", "duration_s": 20,
+                 "knobs": {"points": {"68": 30}}, "workloads": ["cuda"],
+                 "samples": [{"t": 0.5 * i, "clock_mhz": 1800.0 + i, "power_draw_w": 200.0,
+                              "performance_decrease": {"bits": 2}} for i in range(40)]}
+        untimed = dict(timed, id="b", outcome="passed", fault=None, mode="EMULATED",
+                       samples=[{"clock_mhz": 1700.0}, "not a sample", {"clock_mhz": 1710.0}])
+        with journal(db) as connection:
+            for r in (timed, untimed):
+                connection.execute("INSERT INTO hardware_trial (id, gpu, state, record) VALUES (?,?,?,?)",
+                                   (r["id"], "gpu-x", "completed", json.dumps(r)))
+            connection.commit()
+        s = self.session()
+        s.journals = {"test": db}
+        page = HistoryPage(s)
+        page.set_active(True)
+        self.assertEqual(page.model.rowCount(), 2)
+        page.mode.setCurrentText("EMU")
+        self.assertEqual(page.proxy.rowCount(), 1)
+        page.mode.setCurrentText("")
+        page.search.setText("clock dropped")
+        self.assertEqual(page.proxy.rowCount(), 1)
+        page.table.selectRow(0)
+        self.assertEqual(page.sheet.values["outcome"].text(), "rejected")
+        self.assertEqual(len(page.trace.data), 40)
+        self.assertEqual(page.trace.data[-1].limits, ("power",))
+        page.search.setText("")
+        row = next(r for r in range(page.proxy.rowCount())
+                   if page.proxy.index(r, 0).data(256).id == "b")
+        page.table.selectRow(row)
+        self.assertEqual([x.t for x in page.trace.data], [0.0, 0.5])  # junk entry skipped, order-based time
+        self.assertIn('"id": "b"', page.raw.toPlainText())
+        self.assertFalse(page.grab().isNull())
+
+
+@unittest.skipUnless(HAVE_QT, "PySide6 not installed")
+class EmulatedJobTests(unittest.TestCase):
+    """The real backend through the GUI job host and the emulator."""
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.dir = Path(self.folder.name)
+        self.env = dict(os.environ, PYTHONPATH=str(ROOT), **{SCALE_ENV: ".02"})
+
+    def tearDown(self):
+        self.folder.cleanup()
+
+    def host(self, *argv):
+        command = [sys.executable, "-m", "oc_optimize_gui.jobhost", "--emulated", str(self.dir), "--",
+                   "--db", str(self.dir / "emulated.sqlite3"), *argv]
+        return subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, encoding="utf-8", errors="replace", env=self.env, cwd=str(ROOT))
+
+    def gpu_state(self):
+        return json.loads((self.dir / "gpu.json").read_text())
+
+    def test_gate_then_stop_request_restores_stock(self):
+        from oc_optimize.emulator.support import GPU
+
+        gate = self.host("hardware-integration-test", "--gpu", GPU, "--supervised", "--out", str(self.dir / "g.json"))
+        out, _ = gate.communicate(timeout=600)
+        self.assertEqual(gate.returncode, 0, out[-2000:])
+        self.assertIn("Integration test PASSED", out)
+
+        scan = self.host("hardware-vf-scan", "--gpu", GPU, "--supervised", "--voltage-points", "3",
+                         "--offset-min-mhz", "-30", "--offset-max-mhz", "60", "--screen-seconds", "20",
+                         "--out", str(self.dir / "vf.json"))
+        deadline = time.monotonic() + 300
+        seen = []
+        for line in scan.stdout:
+            seen.append(line)
+            if "vf-screen" in line and "MHz" in line:
+                break
+            self.assertLess(time.monotonic(), deadline, "scan never started screening")
+        else:
+            scan.wait(timeout=60)
+            self.fail(f"scan exited ({scan.returncode}) before screening:\n" + "".join(seen)[-2000:])
+        scan.stdin.write("stop\n")
+        scan.stdin.flush()
+        out, _ = scan.communicate(timeout=300)
+        self.assertEqual(scan.returncode, 130, "".join(seen)[-1500:] + out[-1500:])
+        state = self.gpu_state()
+        self.assertEqual(state["offsets"], {"core": 0, "memory": 0})
+        self.assertFalse(state["points"])
+        self.assertIsNone(state["lock"])
+        with closing(sqlite3.connect(self.dir / "emulated.sqlite3")) as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM hardware_trial WHERE state='pending'").fetchone()[0], 0)
+            modes = {r[0] for r in c.execute("SELECT json_extract(record, '$.mode') FROM hardware_trial")}
+        self.assertEqual(modes, {"EMULATED"})
+
+
+if __name__ == "__main__":
+    unittest.main()
