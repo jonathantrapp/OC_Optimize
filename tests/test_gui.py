@@ -218,10 +218,14 @@ class SafetyWiringTests(unittest.TestCase):
         with journal(db) as connection:
             for i, (outcome, note, clock) in enumerate((("passed", "benchmark hold: stock", 1800.0),
                                                         ("passed", "benchmark hold: fast", 1950.0),
-                                                        ("driver_reset", "benchmark hold: crashy", 2100.0))):
+                                                        ("driver_reset", "benchmark hold: crashy", 2100.0),
+                                                        ("passed", "benchmark hold: flaky", 2050.0),
+                                                        ("control_failure", "benchmark hold: flaky", 2040.0))):
                 record = {"id": str(i), "created": f"2026-12-07T1{i}:00:00+00:00", "kind": "profile",
                           "phase": "benchmark-hold", "outcome": outcome, "mode": "HARDWARE_MEASURED", "note": note,
                           "samples": [dict(s, clock_mhz=clock) for s in loaded]}
+                if outcome == "control_failure":
+                    record["fault"] = "Emergency stop is latched (operator: driver TDR (LiveKernelEvent 141))"
                 connection.execute("INSERT INTO hardware_trial (id, gpu, state, record) VALUES (?,?,?,?)",
                                    (str(i), "gpu-x", "completed", json.dumps(record)))
             connection.commit()
@@ -229,9 +233,28 @@ class SafetyWiringTests(unittest.TestCase):
         s.journals = {"test": db}
         page = BenchmarksPage(s)
         page.set_active(True)
-        self.assertEqual(page.model.rowCount(), 3)
+        self.assertEqual(page.model.rowCount(), 5)
+        # crashy has no passing run; flaky passed once but also had a TDR, so
+        # it is flagged and ranked below the stable configurations.
+        self.assertEqual([(r[0], r[6]) for r in page.bars.rows], [("fast", ""), ("stock", ""), ("flaky", "unstable")])
+        self.assertIn("2 run(s) that did not pass", page.caveat.text())
+        self.assertIn("workload", page.caveat.text())
+        # Labelling holds moves them into their own comparison group.
+        page.labels.set(["1", "0"], "Steel Nomad")
+        page.reload()
+        self.assertIn("Hold: Steel Nomad", [page.bench.itemText(i) for i in range(page.bench.count())])
+        page.bench.setCurrentText("Hold: Steel Nomad")
         self.assertEqual(sorted(r[0] for r in page.bars.rows), ["fast", "stock"])
-        self.assertIn("1 run(s) that did not pass excluded", page.chart_panel.title.text())
+
+    def test_evidence_marks_driver_resets_unstable_and_envelope_stops_not(self):
+        from oc_optimize_gui.services.evidence import CRASH, ENVELOPE, INCONCLUSIVE, PASS, classify_hold
+
+        self.assertEqual(classify_hold("passed"), PASS)
+        self.assertEqual(classify_hold("driver_reset"), CRASH)
+        self.assertEqual(classify_hold("control_failure", "Emergency stop is latched (operator: driver TDR "
+                                       "(LiveKernelEvent 141))"), CRASH)
+        self.assertEqual(classify_hold("limit", "Board power draw 220.06 W exceeded the 220 W envelope"), ENVELOPE)
+        self.assertEqual(classify_hold("control_failure", "NVOC command failed (1)"), INCONCLUSIVE)
 
     def test_history_page_shows_a_trial_and_its_telemetry(self):
         from oc_optimize.hardware import journal

@@ -16,25 +16,12 @@ from PySide6.QtWidgets import (QFileDialog, QHeaderView, QMessageBox, QPlainText
 
 from .. import theme
 from ..services.commands import Commands
+from ..services.evidence import collect
 from ..services.profiles import discover
 from ..widgets.common import Panel, Sheet, button, label
 from ..widgets.jobs import confirm_and_run
 from ..widgets.vfchart import Curve, VfChart
 from .base import Page
-
-
-def hold_evidence(reader):
-    """name -> (passed, failed) game/benchmark holds recorded in the journal."""
-    out = {}
-    if reader is None:
-        return out
-    for t in reader.trials():
-        if not t.note.startswith(("benchmark hold", "game hold")) or ":" not in t.note:
-            continue
-        name = t.note.split(":", 1)[1].strip()
-        passed, failed = out.get(name, (0, 0))
-        out[name] = (passed + (t.outcome == "passed"), failed + (t.outcome in ("rejected", "aborted")))
-    return out
 
 
 class ProfilesPage(Page):
@@ -49,7 +36,7 @@ class ProfilesPage(Page):
         split = QSplitter(Qt.Orientation.Horizontal)
         list_panel = Panel("Profiles").set_flush()
         self.model = QStandardItemModel(0, 8)
-        self.model.setHorizontalHeaderLabels(["Src", "Name", "Tier", "Cap", "Margin", "Mem", "Evidence", "Schema"])
+        self.model.setHorizontalHeaderLabels(["Src", "Name", "Tier", "Cap", "Margin", "Mem", "Stability (holds)", "Schema"])
         self.table = QTableView()
         self.table.setModel(self.model)
         self.table.setSortingEnabled(True)
@@ -76,7 +63,7 @@ class ProfilesPage(Page):
         detail = Panel("Details")
         self.detail = Sheet([("name", "Name"), ("tier", "Tier"), ("mode", "Evidence mode"), ("cap", "Cap"),
                              ("margin", "Margin", "MHz"), ("memory", "Memory offset", "MHz"), ("gpu", "For GPU"),
-                             ("created", "Created"), ("validation", "Backend validation"), ("holds", "Game holds"),
+                             ("created", "Created"), ("validation", "Backend validation"), ("holds", "Stability"),
                              ("schema", "Schema check"), ("file", "File")], label_width=120)
         detail.add(self.detail)
         self.validate_btn = detail.add_action(button("Validate…", self._validate, tip="Run hardware-validate-profile"))
@@ -108,35 +95,28 @@ class ProfilesPage(Page):
 
     def reload(self):
         self.entries = discover(self._dirs())
-        evidence = {}
-        for name in self.session.journals:
-            reader = self.session.reader(name)
-            try:
-                for key, (ok, bad) in hold_evidence(reader).items():
-                    a, b = evidence.get(key, (0, 0))
-                    evidence[key] = (a + ok, b + bad)
-            except Exception:
-                continue
-        self.evidence = evidence
+        self.evidence = collect(self.session.reader(name) for name in self.session.journals)
         self.model.removeRows(0, self.model.rowCount())
         p = theme.current()
         for row, e in enumerate(self.entries):
             d = e.data
-            passed, failed = evidence.get(e.name, (0, 0))
-            hold = f"{passed} pass / {failed} fail" if passed or failed else "—"
+            ev = self.evidence.get(e.name)
             cap = (f"{d['cap_mhz']:.0f} @ {d['cap_mv']:g}" if isinstance(d.get("cap_mhz"), (int, float))
                    and isinstance(d.get("cap_mv"), (int, float)) else "—")
             cells = [e.provenance.badge, e.name, e.tier, cap,
                      str(d.get("margin_mhz", "—")), f"{d.get('memory_offset_mhz', 0):+}" if d.get("memory_offset_mhz") else "0",
-                     hold, "ok" if e.valid else "INVALID"]
+                     ev.short() if ev else "—", "ok" if e.valid else "INVALID"]
             items = [QStandardItem(c) for c in cells]
             items[0].setData(row, Qt.ItemDataRole.UserRole)
             if not e.valid:
-                items[7].setForeground(theme.current().q("fault"))
-            if failed:
-                items[6].setForeground(theme.current().q("fault"))
-            elif passed:
-                items[6].setForeground(theme.current().q("ok"))
+                items[7].setForeground(p.q("fault"))
+            if ev is not None:
+                color = {"fail": "fault", "pass": "ok", "warn": "warn"}.get(ev.kind)
+                if color:
+                    items[6].setForeground(p.q(color))
+                items[6].setToolTip(ev.summary())
+                if ev.verdict == "unstable":
+                    items[1].setToolTip(f"{e.name}: {ev.summary()}")
             self.model.appendRow(items)
         self.folders.setText("Folders: " + " · ".join(str(d) for d in self._dirs() if Path(d).is_dir()))
         self.loaded = True
@@ -160,9 +140,17 @@ class ProfilesPage(Page):
         p = theme.current()
         for key in ("name", "tier", "mode", "cap", "margin", "memory", "gpu", "created", "validation"):
             self.detail.set(key, s.get(key))
-        passed, failed = self.evidence.get(e.name, (0, 0))
-        self.detail.set("holds", f"{passed} passed, {failed} failed" if passed or failed else "none recorded",
-                        p.fault if failed else (p.ok if passed else None))
+        uuid = (e.data.get("uuid") or "")
+        here = getattr(self.session.device, "uuid", "") or ""
+        if uuid and uuid.casefold() == here.casefold():
+            self.detail.set("gpu", f"This GPU ({uuid[:13]}…)", p.ok)
+        elif uuid:
+            self.detail.set("gpu", f"Another GPU ({uuid[:13]}…), not this {self.session.device.info.get('name', 'GPU')}",
+                            p.warn)
+        ev = self.evidence.get(e.name)
+        color = {"fail": p.fault, "pass": p.ok, "warn": p.warn}.get(ev.kind) if ev else None
+        self.detail.set("holds", ev.summary() if ev else "No holds recorded", color)
+        self.detail.values["holds"].setWordWrap(True)
         self.detail.set("schema", "ok" if e.valid else "invalid", p.ok if e.valid else p.fault)
         self.detail.set("file", e.path.name)
         self.detail.values["file"].setToolTip(str(e.path))

@@ -16,9 +16,11 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
-                               QHeaderView, QLineEdit, QMessageBox, QSplitter, QTableView, QVBoxLayout, QWidget)
+                               QHeaderView, QInputDialog, QLineEdit, QMessageBox, QSplitter, QTableView, QVBoxLayout,
+                               QWidget)
 
 from .. import theme
+from ..services.evidence import WorkloadLabels, classify_hold, collect, hold_config
 from ..widgets.bars import CompareBars
 from ..widgets.common import Panel, button, label
 from .base import Page
@@ -52,24 +54,35 @@ def save_score(path, row):
         w.writerow({k: row.get(k, "") for k in FIELDS})
 
 
-def hold_rows(reader, load_w=120):
-    """Benchmark/game holds from the journal as comparable measurements."""
+UNLABELLED = "Hold: workload not recorded"
+
+
+def hold_rows(reader, labels=None, load_w=120):
+    """Benchmark/game holds from the journal as comparable measurements.
+
+    The backend does not record which game or benchmark ran during a hold, so
+    holds are grouped by the workload label the operator assigned
+    (``WorkloadLabels``); unlabelled holds share one group that is marked as
+    possibly mixing workloads."""
     if reader is None:
         return []
     rows = []
     for t in reader.trials():
-        if t.phase not in ("benchmark-hold", "game-hold") and not t.note.startswith(("benchmark hold", "game hold")):
+        config = hold_config(t)
+        if config is None:
             continue
         record = reader.trial(t.id) or {}
         samples = [s for s in record.get("samples") or [] if (s.get("power_draw_w") or 0) >= load_w]
         clocks = [s.get("clock_mhz") for s in samples if s.get("clock_mhz")]
         if not clocks:
             continue
-        config = t.note.split(":", 1)[1].strip() if ":" in t.note else (t.knob_text() or "stock")
-        rows.append({"date": t.created[:10], "benchmark": "Hold: avg loaded clock", "configuration": config,
-                     "score": statistics.fmean(clocks), "unit": "MHz",
+        workload = labels.get(t.id) if labels else None
+        meaning = classify_hold(t.outcome, t.fault)
+        rows.append({"date": t.created[:10], "benchmark": f"Hold: {workload}" if workload else UNLABELLED,
+                     "configuration": config, "score": statistics.fmean(clocks), "unit": "MHz",
                      "board_w": statistics.fmean(s.get("power_draw_w") for s in samples),
-                     "source": t.provenance.badge, "notes": f"{t.outcome}, {len(samples)} loaded samples",
+                     "source": t.provenance.badge, "trial_id": t.id, "meaning": meaning,
+                     "notes": f"{t.outcome}, {len(samples)} loaded samples, {t.duration_s or 0:.0f} s",
                      # Only a hold that passed is a result. A hold that ended
                      # in a driver reset or control failure says nothing about
                      # the clock that configuration sustains.
@@ -137,8 +150,14 @@ class BenchmarksPage(Page):
         chart_panel = self.chart_panel = Panel(self.CHART_TITLE).set_flush()
         self.bars = CompareBars()
         chart_panel.add(self.bars, 1)
+        self.caveat = label("", "caption", "Caption")
+        self.caveat.setWordWrap(True)
+        self.caveat.setContentsMargins(theme.SM, theme.XS, theme.SM, theme.XS)
+        chart_panel.add(self.caveat)
         split.addWidget(chart_panel)
         table_panel = Panel("Results").set_flush()
+        self.label_btn = table_panel.add_action(button(
+            "Set workload…", self._label, tip="Name the game or benchmark that ran during the selected holds"))
         self.model = QStandardItemModel(0, 7)
         self.model.setHorizontalHeaderLabels(["Src", "Date", "Benchmark", "Configuration", "Score", "Power (W)", "Notes"])
         self.table = QTableView()
@@ -152,11 +171,14 @@ class BenchmarksPage(Page):
         header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
         self.table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.table.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
+        self.table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
         table_panel.add(self.table, 1)
         split.addWidget(table_panel)
         split.setSizes([260, 300])
         self.body.addWidget(split, 1)
         self.rows = []
+        self.labels = WorkloadLabels(session.work / "hold_workloads.json")
+        self.evidence = {}
         self.bench.currentIndexChanged.connect(self._draw)
         self.baseline.currentIndexChanged.connect(self._draw)
         self.journal.currentIndexChanged.connect(lambda *_: self.reload())
@@ -169,7 +191,8 @@ class BenchmarksPage(Page):
     def reload(self):
         reader = self.session.reader(self.journal.currentData()) if self.journal.count() else None
         try:
-            holds = hold_rows(reader)
+            holds = hold_rows(reader, self.labels)
+            self.evidence = collect([reader])
         except Exception as exc:
             holds = []
             QMessageBox.warning(self, "Journal unreadable", str(exc))
@@ -188,6 +211,7 @@ class BenchmarksPage(Page):
             cells = [r["source"], r["date"], r["benchmark"], r["configuration"], f"{r['score']:.1f} {r.get('unit', '')}",
                      f"{float(r['board_w']):.1f}" if r.get("board_w") not in ("", None) else "—", r.get("notes", "")]
             items = [QStandardItem(str(c)) for c in cells]
+            items[0].setData(r.get("trial_id"), Qt.ItemDataRole.UserRole)
             if not r.get("valid", True):
                 for item in items:
                     item.setForeground(theme.current().q("text_faint"))
@@ -218,8 +242,6 @@ class BenchmarksPage(Page):
         every = [r for r in self.rows if r["benchmark"] == bench]
         rows = [r for r in every if r.get("valid", True)]
         excluded = len(every) - len(rows)
-        self.chart_panel.title.setText(self.CHART_TITLE + (f" · {excluded} run(s) that did not pass excluded"
-                                                            if excluded else ""))
         groups = {}
         for r in rows:
             groups.setdefault(r["configuration"], []).append(r)
@@ -235,10 +257,26 @@ class BenchmarksPage(Page):
         for name in configs:
             values = [r["score"] for r in groups[name]]
             badge = "/".join(sorted({r["source"] for r in groups[name]}))
-            out.append((name, statistics.fmean(values), min(values), max(values), len(values), badge))
-        out.sort(key=lambda r: r[1], reverse=True)
+            ev = self.evidence.get(name)
+            flag = "unstable" if ev is not None and ev.verdict == "unstable" else ""
+            out.append((name, statistics.fmean(values), min(values), max(values), len(values), badge, flag))
+        # A configuration with a recorded driver reset is never ranked above a
+        # stable one, however fast its passing runs were.
+        out.sort(key=lambda r: (bool(r[6]), -r[1]))
         unit = rows[0].get("unit", "") if rows else ""
         self.bars.set_rows(out, self.baseline.currentText(), unit)
+        notes = []
+        if bench == UNLABELLED:
+            notes.append("These holds have no workload label, so they may mix different games and benchmarks. "
+                         "Select holds below and use Set workload to compare like with like.")
+        unstable = [r[0] for r in out if r[6]]
+        if unstable:
+            notes.append("Hatched: driver reset recorded in at least one hold (" + ", ".join(unstable)
+                         + "). Their passing runs are shown, ranked last.")
+        if excluded:
+            notes.append(f"{excluded} run(s) that did not pass are listed below but excluded from the averages.")
+        self.caveat.setText(" ".join(notes))
+        self.caveat.setVisible(bool(notes))
 
     def _add(self):
         dialog = AddScore(self, [r["benchmark"] for r in self.rows])
@@ -262,3 +300,21 @@ class BenchmarksPage(Page):
             row["source"] = row.get("source") or "USER"
             save_score(self.path, row)
         self.reload()
+
+    def _label(self):
+        ids = []
+        for index in self.table.selectionModel().selectedRows():
+            trial_id = self.model.item(index.row(), 0).data(Qt.ItemDataRole.UserRole)
+            if trial_id:
+                ids.append(trial_id)
+        if not ids:
+            QMessageBox.information(self, "Set workload", "Select one or more journal holds in the results table. "
+                                    "User-entered scores already name their benchmark.")
+            return
+        known = sorted({r["benchmark"][6:] for r in self.rows if r.get("trial_id") and r["benchmark"] != UNLABELLED})
+        text, ok = QInputDialog.getItem(self, "Set workload", f"Game or benchmark that ran during {len(ids)} hold(s)."
+                                        " Holds are only compared with holds under the same workload.\n\n"
+                                        "Leave empty to remove the label.", known, 0, True)
+        if ok:
+            self.labels.set(ids, text)
+            self.reload()

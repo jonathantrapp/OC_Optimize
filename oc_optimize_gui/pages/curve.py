@@ -7,6 +7,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QHeaderView, Q
 
 from .. import theme
 from ..services.device import DeviceError
+from ..services.evidence import collect
 from ..services.profiles import discover, export_draft, fits_curve
 from ..widgets.common import Panel, Sheet, button, label
 from ..widgets.vfchart import MAX_STEP_MHZ, Curve, VfChart
@@ -137,6 +138,7 @@ class CurvePage(Page):
         hidden = len(found) - len(self.profiles)
         tip = (f"{hidden} profile(s) made on another GPU model are not listed." if hidden
                else "Profiles made on this GPU model.")
+        evidence = collect(self.session.reader(name) for name in self.session.journals)
         for box in self.compare:
             box.setToolTip(tip)
             current = box.currentText()
@@ -144,13 +146,18 @@ class CurvePage(Page):
             box.clear()
             box.addItem("— none —", None)
             for entry in self.profiles:
-                box.addItem(f"{entry.name} ({entry.provenance.badge})", entry)
+                ev = evidence.get(entry.name)
+                tag = " · unstable" if ev is not None and ev.verdict == "unstable" else ""
+                box.addItem(f"{entry.name} ({entry.provenance.badge}{tag})", entry)
+                if tag:
+                    box.setItemData(box.count() - 1, ev.summary(), Qt.ItemDataRole.ToolTipRole)
             index = box.findText(current)
             box.setCurrentIndex(index if index >= 0 else 0)
             box.blockSignals(False)
         if self.compare[0].currentIndex() == 0 and self.profiles:
             # Default to the most recent profile that passed backend validation.
-            validated = [i for i, e in enumerate(self.profiles) if e.provenance.badge == "VALID"]
+            validated = [i for i, e in enumerate(self.profiles) if e.provenance.badge == "VALID"
+                         and getattr(evidence.get(e.name), "verdict", "") != "unstable"]
             best = max(validated or range(len(self.profiles)),
                        key=lambda i: str(self.profiles[i].data.get("created") or ""))
             self.compare[0].setCurrentIndex(best + 1)

@@ -1,7 +1,7 @@
 """Horizontal comparison bars: mean with run range, delta vs a baseline."""
 
 from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QFontMetrics, QPainter, QPen
+from PySide6.QtGui import QBrush, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from .. import theme
@@ -9,7 +9,9 @@ from .chart import nice_step
 
 
 class CompareBars(QWidget):
-    """rows: [(label, mean, lo, hi, n, provenance_badge)], baseline label."""
+    """rows: [(label, mean, lo, hi, n, provenance_badge[, flag])], baseline label.
+    A non-empty flag ("unstable") draws the bar hatched in the fault colour
+    with the flag text, so colour is not the only carrier."""
 
     ROW = 24
 
@@ -38,7 +40,7 @@ class CompareBars(QWidget):
             painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "No results for this benchmark")
             return
         label_w = min(240, max(fm.horizontalAdvance(r[0]) for r in self.rows) + 46)
-        right_w = 150
+        right_w = 210
         plot = QRectF(label_w, 6, max(40, self.width() - label_w - right_w), len(self.rows) * self.ROW)
         hi = max(r[3] for r in self.rows)
         lo = min(r[2] for r in self.rows)
@@ -55,7 +57,9 @@ class CompareBars(QWidget):
             painter.drawText(QRectF(x - 30, plot.bottom() + 2, 60, 14), Qt.AlignmentFlag.AlignCenter, f"{v:g}")
             v += step
         base = next((r for r in self.rows if r[0] == self.baseline), None)
-        for i, (name, mean, rlo, rhi, n, badge) in enumerate(self.rows):
+        for i, row in enumerate(self.rows):
+            name, mean, rlo, rhi, n, badge = row[:6]
+            flag = row[6] if len(row) > 6 else ""
             y = plot.top() + i * self.ROW
             painter.setPen(p.q("text"))
             painter.drawText(QRectF(4, y, label_w - 50, self.ROW), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
@@ -63,8 +67,12 @@ class CompareBars(QWidget):
             painter.setPen(p.q("text_dim"))
             painter.drawText(QRectF(label_w - 44, y, 40, self.ROW), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, badge)
             w = (mean - x0) / (x1 - x0) * plot.width()
-            color = p.q("trace_stock") if name == self.baseline else p.q("accent")
-            painter.fillRect(QRectF(plot.left(), y + 6, w, self.ROW - 12), color)
+            bar = QRectF(plot.left(), y + 6, w, self.ROW - 12)
+            if flag:
+                painter.fillRect(bar, p.q("fault_bg"))
+                painter.fillRect(bar, QBrush(p.q("fault"), Qt.BrushStyle.BDiagPattern))
+            else:
+                painter.fillRect(bar, p.q("trace_stock") if name == self.baseline else p.q("accent"))
             if n > 1:
                 a = plot.left() + (rlo - x0) / (x1 - x0) * plot.width()
                 b = plot.left() + (rhi - x0) / (x1 - x0) * plot.width()
@@ -75,6 +83,8 @@ class CompareBars(QWidget):
             text = f"{mean:.0f} {self.unit}  n={n}"
             if base and name != self.baseline and base[1]:
                 text += f"  {100 * (mean / base[1] - 1):+.1f} %"
+            if flag:
+                text += f"  {flag}"
             painter.setPen(p.q("text"))
             painter.setFont(theme.font("caption", mono=True))
             painter.drawText(QRectF(plot.right() + 8, y, right_w - 8, self.ROW),
