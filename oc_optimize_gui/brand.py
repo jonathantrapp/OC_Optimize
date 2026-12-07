@@ -96,16 +96,40 @@ def app_icon():
     return icon
 
 
+ICO_SIZES = (16, 20, 24, 32, 40, 48, 64, 96, 128, 256)
+
+
+def ico_bytes(sizes=ICO_SIZES):
+    """Multi-resolution Windows .ico: one image per size, each drawn at that
+    exact pixel size (small sizes use the simplified mark), stored as
+    PNG-compressed entries (supported by Windows since Vista)."""
+    import struct
+    from PySide6.QtCore import QBuffer, QIODevice
+
+    images = []
+    for size in sizes:
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        pixmap(size).toImage().save(buf, "PNG")
+        images.append((size, bytes(buf.data())))
+    header = struct.pack("<HHH", 0, 1, len(images))
+    offset = 6 + 16 * len(images)
+    entries, blobs = b"", b""
+    for size, data in images:
+        dim = 0 if size >= 256 else size
+        entries += struct.pack("<BBBBHHII", dim, dim, 0, 0, 1, 32, len(data), offset + len(blobs))
+        blobs += data
+    return header + entries + blobs
+
+
 def write_icon_files(folder):
-    """PNG set plus a multi-size .ico for packaging (PyInstaller --icon)."""
+    """PNG set plus a multi-resolution .ico for packaging (PyInstaller --icon)."""
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     for size in (16, 32, 48, 256):
         pixmap(size).save(str(folder / f"oc-optimize-{size}.png"))
     ico = folder / "oc-optimize.ico"
-    # Qt's ICO writer stores one image per call; write the largest, which
-    # Windows scales, and keep the PNGs for exact small sizes.
-    pixmap(256).toImage().save(str(ico), "ICO")
+    ico.write_bytes(ico_bytes())
     return ico
 
 
