@@ -82,6 +82,24 @@ EXPECTED_DRIVER = "617.42"
 # readback is reported on a 6.25/12.5 mV grid.
 VOLTAGE_TOLERANCE_MV = 12.5
 CLOCK_TOLERANCE_MHZ = 15
+HEALTH_REFERENCE = "cuda-check"
+
+
+HEALTH_CLOCK_CREDIT = .95  # at most a 5 % lower stock clock (heat left by a failed candidate) is credited
+
+
+def health_ratio(stock, reference):
+    """Stock throughput after a failed candidate relative to the session
+    reference. For the deterministic GEMM reference (raw TFLOPS repeat within
+    ~2 %; per-MHz normalization spread 3.2 % on GA104, so it is not used), a
+    lower stock clock is credited down to HEALTH_CLOCK_CREDIT: a hotter card
+    boosts lower, but a clock stuck further down is itself a degraded state."""
+    ratio = primary_rate(stock) / primary_rate(reference)
+    clock, ref_clock = stock.get("median_clock_mhz"), reference.get("median_clock_mhz")
+    if stock.get("workload") == HEALTH_REFERENCE and clock and ref_clock:
+        ratio /= max(min(1.0, clock / ref_clock), HEALTH_CLOCK_CREDIT)
+    return ratio
+
 LOAD_DRIFT_MHZ = 90  # measured GA104 default-plane drift under load (HANDOFF semantics 4)
 # NVAPI performance-decrease reasons that mean a power or thermal limit:
 # thermal (1), power control (2), insufficient power (16). Bit 8 is
@@ -567,7 +585,11 @@ class HardwareSession:
                                (self.driver.gpu.casefold(),)).fetchone() is not None
 
     def establish(self, reference_workloads=("cuda",), seconds=20):
-        """Identity, stock state, and a stock reference for each workload."""
+        """Identity, stock state, and a stock reference for each workload,
+        plus the deterministic ``cuda-check`` health reference that
+        ``clean_baseline`` compares against after a failed candidate."""
+        if HEALTH_REFERENCE not in reference_workloads:
+            reference_workloads = (*reference_workloads, HEALTH_REFERENCE)
         if self.pending():
             raise ControlFailure("Recover the pending hardware trial before starting another")
         fingerprint = verify_target(self.driver.identity(), self.driver_version)
@@ -871,6 +893,8 @@ class HardwareSession:
         if problem:
             raise problem[0](problem[1])
         metrics["samples"] = len(samples)
+        if summary.get("median_clock_mhz"):
+            metrics["median_clock_mhz"] = summary["median_clock_mhz"]
         return metrics
 
     def sample(self, cursor):
@@ -915,14 +939,21 @@ class HardwareSession:
 
     def clean_baseline(self, record):
         """After a recoverable failure: verified stock readback plus a stock
-        workload whose throughput matches the session reference."""
-        name = next(iter(self.baseline.reference), None)
+        workload whose throughput matches the session reference.
+
+        The comparison uses the deterministic ``cuda-check`` reference (see
+        ``health_ratio``); the random-mix ``cuda`` TFLOPS varied 0.107-0.259
+        between identical stock runs and is not fit for this check."""
+        name = HEALTH_REFERENCE if HEALTH_REFERENCE in self.baseline.reference else next(
+            iter(self.baseline.reference), None)
         if name is None:
             return
         reference = self.baseline.reference[name]
         stock = self.trial_stock(name)
-        ratio = primary_rate(stock) / primary_rate(reference)
-        record["baseline_after"] = {"workload": name, "ratio": ratio, "at": utc_now()}
+        ratio = health_ratio(stock, reference)
+        record["baseline_after"] = {"workload": name, "ratio": ratio, "at": utc_now(),
+                                    "reference": {k: reference.get(k) for k in ("throughput_tflops", "median_clock_mhz")},
+                                    "stock": {k: stock.get(k) for k in ("throughput_tflops", "median_clock_mhz")}}
         if ratio < .97:
             raise ControlFailure(f"Stock {name} throughput fell to {ratio:.1%} of the session reference after "
                                  "a failed candidate. Stop and diagnose at stock.")

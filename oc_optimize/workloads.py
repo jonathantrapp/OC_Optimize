@@ -13,6 +13,10 @@ Coverage and what each verdict can and cannot detect:
              and engine errors and reports FPS. It has no pixel-correctness
              check, so it cannot detect silent rendering artifacts.
 * ``mixed``  CUDA validation and the Vulkan render load concurrently.
+* ``cuda-check`` GEMM-only CUDA with validation: a fixed amount of work per
+             run, so its TFLOPS (per MHz of effective clock) is the stock
+             health reference after a failed candidate. ``cuda`` TFLOPS is not:
+             its random kernel mix makes the GEMM share of a run vary.
 * ``memtest`` Optional operator-supplied memtest_vulkan (see ``memtest.py``):
              Vulkan VRAM pattern test in P0. Throughput: median written +
              checked GB/s per 30 s interval, repeatable within 0.3 %; the
@@ -70,6 +74,13 @@ WORKLOADS = {
         env={"NVOC_VERIFY_SLAB_PCT": "60"}, graphics=True,
         description="VRAM integrity: address-walk slab and resident patterns",
     ),
+    # Stock-health reference: GEMM only, so every run executes the same work
+    # (1470 iterations in 20 s on GA104) and TFLOPS repeats within ~1 %. The
+    # ``cuda`` mix picks kernels at random and counts only GEMM FLOPs, so its
+    # TFLOPS swung 0.107-0.259 between identical stock runs (2026-12-07).
+    "cuda-check": Workload("cuda-check", ("--profile", "low-vram", "--precisions", "fp32", "--validate-interval", "3",
+                                          "--kernel-types", "gemm", "--kernel-mixture", "gemm:1"),
+                           min_seconds=20, description="Deterministic GEMM-only stock throughput reference"),
     "vulkan": Workload("vulkan", ("--vulkan-only", "--vulkan"), verdict=False, graphics=True,
                        description="Vulkan graphics render load"),
     "mixed": Workload("mixed", (*CUDA_BASE, "--vulkan"), graphics=True,

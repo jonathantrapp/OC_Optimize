@@ -168,10 +168,10 @@ def _expect_pass(record):
 def _references(session):
     session.establish(reference_workloads=("cuda", "vulkan", "vram"), seconds=20)
     rows = session.db.execute(
-        "SELECT record FROM hardware_trial WHERE gpu=? AND state='completed' ORDER BY rowid DESC LIMIT 3",
+        "SELECT record FROM hardware_trial WHERE gpu=? AND state='completed' ORDER BY rowid DESC LIMIT 4",
         (session.driver.gpu.casefold(),)).fetchall()
     records = [json.loads(row["record"]) for row in rows]
-    samples = [s for record in records for s in record["samples"] if s.get("workload") == "cuda"]
+    samples = [s for record in records for s in record["samples"] if s.get("workload") in ("cuda", "cuda-check")]
     pstates = {name: summary.get("pstates") for record in records for name, summary in record["operating"].items()}
     if session.baseline.stock_memory_mhz is None:
         raise ControlFailure(f"The VRAM workload did not run in P0 ({pstates.get('vram')}); P0 memory offsets "

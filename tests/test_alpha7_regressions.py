@@ -235,6 +235,41 @@ class OperatingPointTests(unittest.TestCase):
         self.assertIsNone(problem)
 
 
+class HealthReferenceTests(unittest.TestCase):
+    """2026-12-07: a stock check after a failed candidate read 68.1 % of the
+    session reference. Three identical stock runs of the random-mix ``cuda``
+    workload gave 0.258 / 0.236 / 0.107 TFLOPS; GEMM-only runs 2.404 / 2.428 /
+    2.416 TFLOPS. The health check uses the deterministic reference per MHz."""
+
+    @staticmethod
+    def check(tflops, clock):
+        return {"workload": "cuda-check", "throughput_tflops": {"FP32": tflops}, "median_clock_mhz": clock}
+
+    def test_measured_stock_repeats_pass(self):
+        from oc_optimize.hardware import health_ratio
+        # healthcheck-1..3 (OC Optimize stock runs, 2026-12-07).
+        runs = [self.check(2.4259, 1939.96), self.check(2.4715, 1915.60), self.check(2.4668, 1921.03)]
+        for stock in runs:
+            for reference in runs:
+                self.assertGreaterEqual(health_ratio(stock, reference), .97)
+
+    def test_heat_is_credited_but_a_stuck_clock_is_not(self):
+        from oc_optimize.hardware import health_ratio
+        reference = self.check(2.47, 1950.0)
+        self.assertGreaterEqual(health_ratio(self.check(2.40, 1895.0), reference), .97)  # 3 % hotter boost
+        self.assertLess(health_ratio(self.check(2.10, 1950.0), reference), .97)  # slower at the same clock
+        self.assertLess(health_ratio(self.check(1.90, 1500.0), reference), .97)  # clock stuck low
+        # The random-mix workload keeps its raw rate (and is no longer the health reference).
+        cuda = {"workload": "cuda", "throughput_tflops": {"FP32": .25}, "median_clock_mhz": 1}
+        self.assertEqual(health_ratio(cuda, cuda), 1.0)
+
+    def test_cuda_check_runs_fixed_gemm_work(self):
+        from oc_optimize.workloads import WORKLOADS
+        args = WORKLOADS["cuda-check"].arguments
+        self.assertEqual(args[args.index("--kernel-types") + 1], "gemm")
+        self.assertEqual(args[args.index("--kernel-mixture") + 1], "gemm:1")
+
+
 class SensorLimitTests(unittest.TestCase):
     # Real readbacks, campaign 25-vfdiag: 875 mV point 68 at +105 MHz.
     @staticmethod
