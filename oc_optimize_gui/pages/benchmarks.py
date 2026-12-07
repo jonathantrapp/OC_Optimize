@@ -13,7 +13,7 @@ import statistics
 from datetime import date
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QStandardItem, QStandardItemModel
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog, QFormLayout,
                                QHeaderView, QInputDialog, QLineEdit, QMessageBox, QSplitter, QTableView, QVBoxLayout,
@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QDoubleSpin
 from .. import theme
 from ..services.evidence import WorkloadLabels, classify_hold, collect, hold_config
 from ..widgets.bars import CompareBars
+from ..widgets.delegates import ProvenanceDelegate, mode_text
 from ..widgets.common import Panel, button, label
 from .base import Page
 
@@ -146,7 +147,7 @@ class BenchmarksPage(Page):
             bar.addWidget(w)
         bar.addStretch(1)
 
-        split = QSplitter(Qt.Orientation.Vertical)
+        split = self.split = QSplitter(Qt.Orientation.Vertical)
         chart_panel = self.chart_panel = Panel(self.CHART_TITLE).set_flush()
         self.bars = CompareBars()
         chart_panel.add(self.bars, 1)
@@ -162,6 +163,7 @@ class BenchmarksPage(Page):
         self.model.setHorizontalHeaderLabels(["Src", "Date", "Benchmark", "Configuration", "Score", "Power (W)", "Notes"])
         self.table = QTableView()
         self.table.setModel(self.model)
+        self.table.setItemDelegateForColumn(0, ProvenanceDelegate(self.table))
         self.table.setSortingEnabled(True)
         self.table.setAlternatingRowColors(True)
         self.table.verticalHeader().hide()
@@ -223,6 +225,17 @@ class BenchmarksPage(Page):
         self._fit_columns()
         self._draw()
 
+    def _fit_split(self):
+        """Give the comparison only the height its rows need; the results
+        table takes the rest instead of a band of empty chart."""
+        total = sum(self.split.sizes())
+        if total <= 0:
+            return
+        caveat = self.caveat.heightForWidth(max(200, self.chart_panel.width() - 2 * theme.SM)) if self.caveat.text() else 0
+        need = theme.TITLE_H + self.bars.minimumHeight() + max(0, caveat) + 2 * theme.XS + 4
+        want = min(int(total * 0.6), need)
+        self.split.setSizes([want, max(120, total - want)])
+
     def _fit_columns(self):
         """Size columns 0-5 to their text. Measured directly because the item
         padding from the stylesheet is not part of the delegate size hint."""
@@ -265,6 +278,7 @@ class BenchmarksPage(Page):
         out.sort(key=lambda r: (bool(r[6]), -r[1]))
         unit = rows[0].get("unit", "") if rows else ""
         self.bars.set_rows(out, self.baseline.currentText(), unit)
+        QTimer.singleShot(0, self._fit_split)
         notes = []
         if bench == UNLABELLED:
             notes.append("These holds have no workload label, so they may mix different games and benchmarks. "

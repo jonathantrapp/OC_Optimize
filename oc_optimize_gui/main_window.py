@@ -4,12 +4,12 @@
 import os
 import time
 
-from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import QAction, QKeySequence
-from PySide6.QtWidgets import (QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMainWindow, QStackedWidget,
+from PySide6.QtCore import QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import QAction, QKeySequence, QPainter
+from PySide6.QtWidgets import (QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMainWindow, QPushButton, QStackedWidget,
                                QStatusBar, QVBoxLayout, QWidget)
 
-from . import theme
+from . import brand, theme
 from .pages.benchmarks import BenchmarksPage
 from .pages.curve import CurvePage
 from .pages.diagnostics import DiagnosticsPage
@@ -21,10 +21,40 @@ from .pages.stability import StabilityPage
 from .widgets.common import Badge, FaultBanner, StatusChip, label
 
 PAGES = (
-    ("Monitor", MonitorPage), ("Curve", CurvePage), ("Optimize", OptimizePage), ("Stability", StabilityPage),
-    ("Benchmarks", BenchmarksPage), ("Profiles", ProfilesPage), ("History", HistoryPage),
+    ("Monitor", MonitorPage), ("History", HistoryPage), ("Benchmarks", BenchmarksPage),
+    ("Optimize", OptimizePage), ("Curve", CurvePage), ("Profiles", ProfilesPage), ("Stability", StabilityPage),
     ("Diagnostics", DiagnosticsPage),
 )
+# Nav groups (sentence case): what you watch, what you change, the app itself.
+GROUPS = (("Observe", ("Monitor", "History", "Benchmarks")),
+          ("Tune", ("Optimize", "Curve", "Profiles", "Stability")),
+          ("System", ("Diagnostics",)))
+
+
+class BrandHeader(QWidget):
+    """Mark and wordmark at the top of the navigation rail."""
+
+    def __init__(self, version, parent=None):
+        super().__init__(parent)
+        self.version = version
+        self.setFixedHeight(48)
+        self.setAccessibleName(f"{brand.NAME} {version}")
+
+    def paintEvent(self, _event):
+        p = theme.current()
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), p.q("bg"))
+        size = 22
+        brand.paint_mark(painter, QRectF(theme.MD, (self.height() - size) / 2, size, size), plate=True, small=True)
+        x = theme.MD + size + theme.SM
+        painter.setPen(p.q("text"))
+        painter.setFont(theme.font("brand"))
+        painter.drawText(QRectF(x, 7, self.width() - x, 20), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                         brand.NAME)
+        painter.setPen(p.q("text_faint"))
+        painter.setFont(theme.font("caption"))
+        painter.drawText(QRectF(x, 25, self.width() - x, 16), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                         self.version)
 
 
 class DeviceBar(QWidget):
@@ -111,27 +141,57 @@ class MainWindow(QMainWindow):
         middle = QHBoxLayout()
         middle.setContentsMargins(0, 0, 0, 0)
         middle.setSpacing(0)
+        rail = QWidget()
+        rail.setObjectName("NavRail")
+        rail.setFixedWidth(theme.NAV_W)
+        rail_col = QVBoxLayout(rail)
+        rail_col.setContentsMargins(0, 0, 0, 0)
+        rail_col.setSpacing(0)
+        rail_col.addWidget(BrandHeader(session.version))
         self.nav = QListWidget()
         self.nav.setObjectName("Nav")
-        self.nav.setFixedWidth(theme.NAV_W)
         self.nav.setAccessibleName("Pages")
         self.nav.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        rail_col.addWidget(self.nav, 1)
+        hint = QPushButton("Shortcuts  F1")
+        hint.setObjectName("Flat")
+        hint.setToolTip("Show keyboard shortcuts")
+        hint.clicked.connect(self.show_shortcuts)
+        hint_row = QHBoxLayout()
+        hint_row.setContentsMargins(theme.SM, theme.XS, theme.SM, theme.SM)
+        hint_row.addWidget(hint)
+        hint_row.addStretch(1)
+        rail_col.addLayout(hint_row)
         self.stack = QStackedWidget()
         self.pages = {}
+        names = [n for n, _ in PAGES]
+        self.page_rows = {}
+        for group, members in GROUPS:
+            head = QListWidgetItem(group)
+            head.setFlags(Qt.ItemFlag.NoItemFlags)
+            head.setSizeHint(QSize(theme.NAV_W, theme.ROW_H + theme.XS))
+            head.setFont(theme.font("caption"))
+            head.setForeground(theme.current().q("text_faint"))
+            self.nav.addItem(head)
+            for name in members:
+                index = names.index(name)
+                item = QListWidgetItem(name)
+                item.setData(Qt.ItemDataRole.UserRole, index)
+                item.setToolTip(f"{name} (Ctrl+{index + 1})")
+                item.setSizeHint(QSize(theme.NAV_W, theme.TOOL_H))
+                item.setToolTip(f"{name}  ·  Ctrl+{index + 1}")
+                self.nav.addItem(item)
+                self.page_rows[index] = self.nav.count() - 1
         for index, (name, cls) in enumerate(PAGES):
-            item = QListWidgetItem(name)
-            item.setToolTip(f"{name} (Ctrl+{index + 1})")
-            item.setSizeHint(QSize(theme.NAV_W, theme.TOOL_H))
-            self.nav.addItem(item)
             page = cls(session, self)
             self.pages[name] = page
             self.stack.addWidget(page)
             action = QAction(self)
             action.setShortcut(QKeySequence(f"Ctrl+{index + 1}"))
-            action.triggered.connect(lambda _=False, i=index: self.nav.setCurrentRow(i))
+            action.triggered.connect(lambda _=False, i=index: self.select_page(i))
             self.addAction(action)
-        self.nav.currentRowChanged.connect(self._switch)
-        middle.addWidget(self.nav)
+        self.nav.currentRowChanged.connect(self._nav_row)
+        middle.addWidget(rail)
         middle.addWidget(self.stack, 1)
         outer.addLayout(middle, 1)
         self.setCentralWidget(root)
@@ -155,6 +215,10 @@ class MainWindow(QMainWindow):
         refresh.setShortcut(QKeySequence("F5"))
         refresh.triggered.connect(self.refresh_safety)
         self.addAction(refresh)
+        keys = QAction("Keyboard shortcuts", self)
+        keys.setShortcuts([QKeySequence("F1"), QKeySequence("Ctrl+/")])
+        keys.triggered.connect(self.show_shortcuts)
+        self.addAction(keys)
 
         session.poller.failed.connect(self._telemetry_failed)
         session.poller.sampled.connect(self._telemetry_ok)
@@ -167,10 +231,39 @@ class MainWindow(QMainWindow):
         self.slow.timeout.connect(self.refresh_safety)
         self.slow.start(3000)
         self.cpu_mark = (time.process_time(), time.monotonic())
-        self.nav.setCurrentRow(0)
+        self.select_page(0)
         self.refresh_safety()
 
     # ---- navigation
+    SHORTCUTS = (
+        ("Ctrl+1 … Ctrl+8", "Go to a page (in navigation order)"),
+        ("Ctrl+.", "Stop the running job (verified return to stock)"),
+        ("F5", "Refresh safety state and journals"),
+        ("Ctrl+Z / Ctrl+Y", "Undo / redo a curve draft edit (Curve)"),
+        ("← → on a chart", "Move the readout cursor; Esc clears it"),
+        ("F1 or Ctrl+/", "This list"),
+    )
+
+    def show_shortcuts(self):
+        from PySide6.QtWidgets import QMessageBox
+
+        rows = "".join(f"<tr><td style='padding:2px 16px 2px 0'><b>{k}</b></td><td>{v}</td></tr>"
+                       for k, v in self.SHORTCUTS)
+        box = QMessageBox(self)
+        box.setWindowTitle("Keyboard shortcuts")
+        box.setTextFormat(Qt.TextFormat.RichText)
+        box.setText(f"<table>{rows}</table>")
+        box.exec()
+
+    def select_page(self, index):
+        self.nav.setCurrentRow(self.page_rows[index])
+
+    def _nav_row(self, row):
+        item = self.nav.item(row)
+        index = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+        if index is not None:
+            self._switch(index)
+
     def _switch(self, index):
         self.stack.setCurrentIndex(index)
         for i in range(self.stack.count()):
@@ -179,7 +272,7 @@ class MainWindow(QMainWindow):
                 page.set_active(i == index)
 
     def show_page(self, name):
-        self.nav.setCurrentRow([n for n, _ in PAGES].index(name))
+        self.select_page([n for n, _ in PAGES].index(name))
 
     # ---- safety state
     def refresh_safety(self):

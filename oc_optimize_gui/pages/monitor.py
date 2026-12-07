@@ -62,12 +62,13 @@ class MonitorPage(Page):
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(theme.XS)
         watermark = s.provenance.watermark
+        sc = s.scales()
         self.chart_clock = TraceChart(s.buffer, [
-            Series("clock_mhz", "Clock", "MHz", "trace_clock", "left", 0, 2200),
-            Series("voltage_mv", "Voltage", "mV", "trace_voltage", "right", 600, 1100, 1),
+            Series("clock_mhz", "Clock", "MHz", "trace_clock", "left", 0, sc["clock_mhz"]),
+            Series("voltage_mv", "Voltage", "mV", "trace_voltage", "right", sc["min_mv"], sc["max_mv"], 1),
         ], title="Clock and voltage")
         self.chart_power = TraceChart(s.buffer, [
-            Series("power_w", "Power", "W", "trace_power", "left", 0, 240, 1),
+            Series("power_w", "Power", "W", "trace_power", "left", 0, sc["power_w"], 1),
             Series("core_c", "Core", "°C", "trace_temp", "right", 20, 100, 1),
             Series("hotspot_c", "Hotspot", "°C", "trace_hotspot", "right", 20, 100, 1),
         ], title="Power and temperature")
@@ -126,6 +127,11 @@ class MonitorPage(Page):
         self.env.set("core", envelope.get("core_c"))
         self.env.set("hot", envelope.get("hotspot_c"))
         self.env.set("volt", envelope.get("max_voltage_mv"))
+        if cap and not all(envelope.get(k) for k in ("core_c", "hotspot_c", "max_voltage_mv")):
+            note = label(f"Not characterized for {cap.chip or cap.name}: a dash means OC Optimize has no measured "
+                         "stop for this GPU, which is one reason writes stay disabled.", obj="Dim")
+            note.setWordWrap(True)
+            env.add(note)
         limits = []
         if envelope.get("board_w"):
             limits.append(Limit("left", float(envelope["board_w"]), f"{envelope['board_w']:.0f} W stop"))
@@ -149,7 +155,9 @@ class MonitorPage(Page):
             value = getattr(sample, key)
             state = None
             if key == "power_w" and value and envelope.get("board_w"):
-                state = "fault" if value > envelope["board_w"] else ("warn" if value > 0.95 * envelope["board_w"] else None)
+                # Running at the power limit is normal (the driver holds it);
+                # only a reading past the envelope stop is a fault.
+                state = "fault" if value > envelope["board_w"] * 1.02 else None
             if key == "hotspot_c" and value and envelope.get("hotspot_c"):
                 state = "fault" if value >= envelope["hotspot_c"] else ("warn" if value >= envelope["hotspot_c"] - 5 else None)
             if key == "core_c" and value and envelope.get("core_c"):

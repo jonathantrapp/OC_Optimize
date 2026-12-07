@@ -31,7 +31,7 @@ class JobConsole(QWidget):
         lay.setSpacing(theme.XS)
         top = QHBoxLayout()
         self.state = StatusChip("pending", "No job running")
-        self.elapsed = label("", "caption", "Caption", mono=True)
+        self.elapsed = label("", "caption_num", "Caption")
         self.stop_btn = button("Stop", self._stop, "Destructive",
                                tip="Ask the backend to stop; it restores and verifies stock (Ctrl+.)")
         self.kill_btn = button("Kill process", self._kill, "Destructive",

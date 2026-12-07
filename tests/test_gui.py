@@ -201,13 +201,44 @@ class SafetyWiringTests(unittest.TestCase):
             window.resize(1280, 760)
             window.show()
             for index in range(len(PAGES)):
-                window.nav.setCurrentRow(index)
+                window.select_page(index)
                 self.app.processEvents()
                 self.assertFalse(window.grab().isNull())
             optimize = window.pages["Optimize"]
             enabled = optimize.step_buttons["gate"].isEnabled()
             self.assertEqual(enabled, preset == "rtx3070-fe")
             window.close()
+
+    def test_guided_mode_mirrors_the_controller_and_locks_read_only_gpus(self):
+        from oc_optimize_gui.pages.optimize import OptimizePage
+        from oc_optimize_gui.pages.optimize_guided import BLOCKED, CURRENT, LATER
+
+        for preset, writable in (("rtx3070-fe", True), ("rtx4070", False)):
+            s = self.session(preset)
+            page = OptimizePage(s)
+            self.addCleanup(page.deleteLater)
+            g = page.guided
+            self.assertEqual(page.stack.currentIndex(), 0, "Guided is the default view")
+            primaries = [k for k, b in g.actions.items() if b is not None and b.objectName() == "Primary"]
+            for key in ("gate", "vf", "validate"):
+                self.assertEqual(g.actions[key].isEnabled(), page.step_buttons[key].isEnabled(), (preset, key))
+            if writable:
+                self.assertEqual(g.current, "gate")
+                self.assertEqual(primaries, ["gate"])
+                self.assertEqual(g.numbers["gate"].state, CURRENT)
+                self.assertTrue(g.actions["gate"].isEnabled())
+            else:
+                self.assertIsNone(g.current)
+                self.assertEqual(primaries, [])
+                self.assertEqual(g.numbers["check"].state, BLOCKED)
+                self.assertEqual(g.numbers["gate"].state, LATER)
+                self.assertFalse(any(g.actions[k].isEnabled() for k in ("gate", "vf", "validate")))
+                self.assertFalse(g.goal.isEnabled())
+                self.assertIn("read-only", g.notes["check"].text())
+            # The view choice persists in the GUI data folder, not the registry.
+            page._set_mode(1)
+            self.assertEqual(OptimizePage(s).stack.currentIndex(), 1)
+            page._set_mode(0)
 
     def test_benchmark_comparison_excludes_holds_that_did_not_pass(self):
         from oc_optimize.hardware import journal
@@ -278,9 +309,9 @@ class SafetyWiringTests(unittest.TestCase):
         page = HistoryPage(s)
         page.set_active(True)
         self.assertEqual(page.model.rowCount(), 2)
-        page.mode.setCurrentText("EMU")
+        page.mode.setCurrentIndex(page.mode.findData("EMU"))
         self.assertEqual(page.proxy.rowCount(), 1)
-        page.mode.setCurrentText("")
+        page.mode.setCurrentIndex(0)
         page.search.setText("clock dropped")
         self.assertEqual(page.proxy.rowCount(), 1)
         page.table.selectRow(0)

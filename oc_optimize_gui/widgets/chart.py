@@ -113,6 +113,7 @@ class TraceChart(QWidget):
         painter.setFont(caption)
         fm = QFontMetrics(caption)
         ranges = {axis: self.axis_range(axis, samples) for axis in ("left", "right")}
+        painter.fillRect(rect, p.q("screen"))
 
         # Grid and axis labels (left axis drives horizontal gridlines).
         for axis in ("left", "right"):
@@ -151,20 +152,10 @@ class TraceChart(QWidget):
         painter.setPen(QPen(p.q("border"), 1))
         painter.drawRect(rect)
 
-        # Watermark for synthetic data.
-        if self.watermark:
-            painter.save()
-            w = fm.horizontalAdvance(self.watermark) + 16
-            band = QRectF(rect.right() - w - 6, rect.top() + 6, w, 18)
-            painter.setPen(QPen(p.q("warn") if "EMULATED" in self.watermark else p.q("text_dim"), 1, Qt.PenStyle.DashLine))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRect(band)
-            painter.drawText(band, Qt.AlignmentFlag.AlignCenter, self.watermark)
-            painter.restore()
-
         if not samples:
             painter.setPen(p.q("text_faint"))
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "No samples yet")
+            self._paint_watermark(painter, rect, fm)
             return
 
         def xy(sample, s):
@@ -174,7 +165,8 @@ class TraceChart(QWidget):
             y = rect.bottom() - (v - rng[0]) / (rng[1] - rng[0]) * rect.height()
             return QPointF(x, y)
 
-        # Limit lines.
+        # Limit lines; labels that would overlap are pushed down a line.
+        used = []
         for limit in self.limits:
             rng = ranges.get(limit.axis)
             if not rng:
@@ -183,10 +175,16 @@ class TraceChart(QWidget):
             painter.setPen(QPen(p.q("trace_limit"), 1, Qt.PenStyle.DashLine))
             painter.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y))
             painter.setPen(p.q("trace_limit"))
-            if limit.axis == "left":
-                painter.drawText(QRectF(rect.left() + 4, y - 15, 220, 14), Qt.AlignmentFlag.AlignLeft, limit.label)
-            else:
-                painter.drawText(QRectF(rect.right() - 224, y + 2, 220, 14), Qt.AlignmentFlag.AlignRight, limit.label)
+            ty = y - 15
+            while any(abs(ty - u) < 14 for u in used):
+                ty += 14
+            used.append(ty)
+            align = Qt.AlignmentFlag.AlignLeft if limit.axis == "left" else Qt.AlignmentFlag.AlignRight
+            x0 = rect.left() + 4 if limit.axis == "left" else rect.right() - 224
+            band = self._watermark_rect(rect, fm)
+            if limit.axis == "left" and band is not None and band.intersects(QRectF(x0, ty, 220, 14)):
+                x0 = band.right() + 8
+            painter.drawText(QRectF(x0, ty, 220, 14), align, limit.label)
 
         # Traces.
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -207,6 +205,8 @@ class TraceChart(QWidget):
             painter.setPen(QPen(p.q(s.trace), 1.5))
             painter.drawPath(path)
         painter.setClipping(False)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        self._paint_watermark(painter, rect, fm)
 
         # Crosshair.
         target = self._cursor_sample(samples, end, rect)
@@ -222,7 +222,8 @@ class TraceChart(QWidget):
             width = max(fm.horizontalAdvance(t) for t in lines) + 14
             height = len(lines) * (fm.height() + 1) + 8
             bx = x + 8 if x + 8 + width < rect.right() else x - 8 - width
-            box = QRectF(bx, rect.top() + 6, width, height)
+            top = rect.top() + (fm.height() + 16 if self.watermark else 6)
+            box = QRectF(bx, top, width, height)
             painter.fillRect(box, p.q("surface_raised"))
             painter.setPen(QPen(p.q("border"), 1))
             painter.drawRect(box)
@@ -238,6 +239,25 @@ class TraceChart(QWidget):
                 painter.setBrush(p.q(s.trace))
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.drawRect(QRectF(pt.x() - 2, pt.y() - 2, 4, 4))
+
+    def _watermark_rect(self, rect, fm):
+        if not self.watermark:
+            return None
+        return QRectF(rect.left() + 6, rect.top() + 6, fm.horizontalAdvance(self.watermark) + 14, fm.height() + 4)
+
+    def _paint_watermark(self, painter, rect, fm):
+        """Provenance band, top-left inside the plot, drawn over the traces so
+        synthetic data can never be mistaken for a measurement."""
+        if not self.watermark:
+            return
+        p = theme.current()
+        painter.save()
+        band = self._watermark_rect(rect, fm)
+        painter.fillRect(band, p.q("screen"))
+        painter.setPen(QPen(p.q("warn") if "EMULATED" in self.watermark else p.q("text_dim"), 1, Qt.PenStyle.DashLine))
+        painter.drawRect(band)
+        painter.drawText(band, Qt.AlignmentFlag.AlignCenter, self.watermark)
+        painter.restore()
 
     def _axis_color(self, axis):
         group = [s for s in self.series if s.axis == axis]

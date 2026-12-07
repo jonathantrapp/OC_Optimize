@@ -8,9 +8,10 @@ backend command; the GUI only sets its documented bounds and shows state.
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGridLayout,
-                               QHBoxLayout, QLineEdit, QSpinBox, QSplitter, QVBoxLayout, QWidget)
+                               QButtonGroup, QHBoxLayout, QLineEdit, QPushButton, QScrollArea, QSpinBox, QSplitter,
+                               QStackedWidget, QVBoxLayout, QWidget)
 
 from oc_optimize import budget
 
@@ -20,6 +21,7 @@ from ..services.profiles import discover
 from ..widgets.common import Panel, Sheet, StatusChip, button, label
 from ..widgets.jobs import JobConsole, confirm_and_run
 from .base import Page
+from .optimize_guided import GuidedFlow
 
 GOALS = {
     "performance": ("Maximum performance", "Full voltage range up to the measured stock peak; flat cap at the top bin.",
@@ -163,11 +165,50 @@ class OptimizePage(Page):
                                                             "hardware-vram-scan", "hardware-validate-profile"})
         console.body_layout.setContentsMargins(theme.SM, theme.SM, theme.SM, theme.SM)
         console.add(self.console, 1)
+        self._advanced_console = console
         rcol.addWidget(console, 1)
         split.addWidget(right)
         split.setStretchFactor(1, 1)
         split.setSizes([380, 900])
-        self.body.addWidget(split, 1)
+
+        # Guided | Advanced. Both views drive this one controller; the choice
+        # is remembered in the GUI data folder (default Guided).
+        self.settings = QSettings(str(session.work / "gui.ini"), QSettings.Format.IniFormat)
+        self.mode_group = QButtonGroup(self)
+        self.mode_buttons = {}
+        seg = QHBoxLayout()
+        seg.setSpacing(0)
+        for i, (key, text) in enumerate((("guided", "Guided"), ("advanced", "Advanced"))):
+            b = QPushButton(text)
+            b.setObjectName("Segment")
+            b.setCheckable(True)
+            b.setAccessibleName(f"{text} view")
+            self.mode_group.addButton(b, i)
+            self.mode_buttons[key] = b
+            seg.addWidget(b)
+        self.header.addLayout(seg)
+        self.stack = QStackedWidget()
+        guided = QSplitter(Qt.Orientation.Horizontal)
+        self.guided = GuidedFlow(self)
+        # Scroll instead of squeezing: wrapped step text must never overlap
+        # at the 1100 x 680 minimum window or at large text scaling.
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(self.guided)
+        guided.addWidget(scroll)
+        self.guided_console = Panel("Backend output").set_flush()
+        self.guided_console.body_layout.setContentsMargins(theme.SM, theme.SM, theme.SM, theme.SM)
+        guided.addWidget(self.guided_console)
+        guided.setStretchFactor(0, 3)
+        guided.setStretchFactor(1, 2)
+        guided.setSizes([700, 480])
+        self.stack.addWidget(guided)
+        self.stack.addWidget(split)
+        self.advanced_split, self.guided_split = split, guided
+        self.body.addWidget(self.stack, 1)
+        self.mode_group.idClicked.connect(self._set_mode)
 
         for w in (self.min_mv, self.max_mv, self.points, self.off_min, self.off_max, self.screen, self.confirm,
                   self.margin, self.mem_max):
@@ -179,6 +220,20 @@ class OptimizePage(Page):
         session.runner.started.connect(lambda *_: self._enable())
         self._apply_goal()
         self.refresh_state()
+        self._set_mode(1 if self.settings.value("optimize/mode", "guided") == "advanced" else 0, save=False)
+
+    def _set_mode(self, index, save=True):
+        """Show Guided (0) or Advanced (1). The single console moves with the
+        view so a running job's output is never hidden."""
+        self.mode_group.button(index).setChecked(True)
+        self.stack.setCurrentIndex(index)
+        host = self.guided_console if index == 0 else self._advanced_console
+        host.body_layout.addWidget(self.console, 1)
+        self.console.show()
+        if save:
+            self.settings.setValue("optimize/mode", "advanced" if index else "guided")
+        self.subtitle.setText("Six steps from a stock card to a validated profile" if index == 0 else
+                              "Supervised characterization → candidate profiles → validation")
 
     # ---- parameters
     def _apply_goal(self, *_):
@@ -226,6 +281,9 @@ class OptimizePage(Page):
         self.estimate.set("confirm", est["probes"]["vf_confirm_trials"])
         self.estimate.set("vram", est["probes"].get("vram_screen_trials", "—"))
         self.estimate.set("hours", f"{est['total_hours']:.1f}")
+        self.estimate_hours = est["total_hours"]
+        if hasattr(self, "guided"):
+            self.guided.refresh()
         self.estimate.set("emulated", f"{est['total_hours'] * 60 * 0.1:.0f}" if self.session.simulated else "—")
 
     # ---- state
@@ -263,6 +321,11 @@ class OptimizePage(Page):
             if key == "validate":
                 enabled = enabled and self.candidate.currentData() is not None
             b.setEnabled(enabled)
+        # Bounds are meaningless on a card that may not be written: lock the
+        # form so nobody tunes numbers that can never run.
+        for w in (self.goal, self.min_mv, self.max_auto, self.max_mv, self.points, self.off_min, self.off_max,
+                  self.screen, self.confirm, self.margin, self.mem_on, self.mem_max, self.memtest):
+            w.setEnabled(allowed and not running and (w is not self.max_mv or not self.max_auto.isChecked()))
         if not allowed:
             self.block.setText(reason)
             self.block.setStyleSheet(f"color: {theme.current().warn};")
@@ -271,6 +334,8 @@ class OptimizePage(Page):
             self.block.setStyleSheet("")
         else:
             self.block.setText("")
+        if hasattr(self, "guided"):
+            self.guided.refresh()
 
     def safety_changed(self, _state):
         if self.isVisible():

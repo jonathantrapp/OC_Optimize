@@ -114,6 +114,7 @@ class VfChart(QWidget):
         painter = QPainter(self)
         painter.fillRect(self.rect(), p.q("surface"))
         rect, yr = self.plot_rect(), self._y_range()
+        painter.fillRect(rect, p.q("screen"))
         cap = theme.font("caption")
         painter.setFont(cap)
         fm = QFontMetrics(cap)

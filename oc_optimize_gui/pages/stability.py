@@ -140,7 +140,7 @@ class StabilityPage(Page):
         col.addWidget(choose)
         result = Panel("Game session summary")
         self.summary = Sheet([("time", "Recorded", "min"), ("loaded", "Under load", "%"), ("avg", "Avg clock", "MHz"),
-                              ("median", "Median clock", "MHz"), ("thr", "≥ 2000 MHz", "%"),
+                              ("median", "Median clock", "MHz"), ("thr", f"≥ {session.scales()['target_mhz']:.0f} MHz", "%"),
                               ("volt", "Avg voltage", "mV"), ("power", "Avg power", "W"), ("core", "Max core", "°C"),
                               ("hot", "Max hotspot", "°C"), ("resets", "Driver resets")], label_width=110)
         result.add(self.summary)
@@ -156,9 +156,10 @@ class StabilityPage(Page):
         rcol.setContentsMargins(0, 0, 0, 0)
         rcol.setSpacing(theme.XS)
         live = Panel("Live (clock · power)").set_flush()
+        sc = session.scales()
         self.chart = TraceChart(session.buffer, [
-            Series("clock_mhz", "Clock", "MHz", "trace_clock", "left", 0, 2200),
-            Series("power_w", "Power", "W", "trace_power", "right", 0, 240, 1),
+            Series("clock_mhz", "Clock", "MHz", "trace_clock", "left", 0, sc["clock_mhz"]),
+            Series("power_w", "Power", "W", "trace_power", "right", 0, sc["power_w"], 1),
         ], window_s=300, title="Stability live telemetry")
         self.chart.set_watermark(session.provenance.watermark)
         self.chart.setMinimumHeight(180)
@@ -191,6 +192,7 @@ class StabilityPage(Page):
         f.setContentsMargins(0, 0, 0, 0)
         self.profile = QComboBox()
         self.profile.setAccessibleName("Profile to validate")
+        self.profile.currentIndexChanged.connect(lambda *_: self._enable())
         self.v_seconds = spin(30, 900, 180, 30, "s")
         self.v_soak = spin(0, 60, 20, 5, "min")
         f.addRow(label("Profile", obj="Dim"), self.profile)
@@ -244,9 +246,12 @@ class StabilityPage(Page):
         entries = discover([self.session.work / "out" / "profiles", *self.session.profile_dirs])
         current = self.profile.currentText()
         self.profile.clear()
-        for e in entries:
-            if e.valid:
-                self.profile.addItem(f"{e.name} · {e.tier}", e)
+        # Validation runs on this card, so only its own profiles are offered.
+        mine = [e for e in entries if e.valid and (e.data.get("uuid") or "").casefold() == self.session.job_gpu.casefold()]
+        for e in mine:
+            self.profile.addItem(f"{e.name} · {e.tier}", e)
+        if not mine:
+            self.profile.addItem("No profiles for this GPU", None)
         i = self.profile.findText(current)
         if i >= 0:
             self.profile.setCurrentIndex(i)
@@ -269,7 +274,8 @@ class StabilityPage(Page):
         allowed = self.session.writes_allowed or not writes
         if key == "stock" and not self.session.writes_allowed:
             allowed = False  # stock control still needs the validated identity check in the backend
-        self.run_btn.setEnabled(allowed and not running)
+        needs_profile = key == "validate" and self.profile.currentData() is None
+        self.run_btn.setEnabled(allowed and not running and not needs_profile)
         if not allowed:
             self.block.setText(self.session.write_block_reason())
             self.block.setStyleSheet(f"color: {theme.current().warn};")
@@ -323,7 +329,8 @@ class StabilityPage(Page):
             self.chart.update()
 
     def _update_summary(self, final=False):
-        s = self.recorder.summary()
+        sc = self.session.scales()
+        s = self.recorder.summary(threshold_mhz=sc["target_mhz"], load_w=sc["load_w"])
         f = theme.fmt
         self.summary.set("time", f"{s['seconds'] / 60:.1f}")
         self.summary.set("loaded", f(100 * s["loaded_share"], "pct"))

@@ -170,7 +170,7 @@ class Readout(QWidget):
         row.addWidget(self.value)
         row.addWidget(self.unit_label, 0, Qt.AlignmentFlag.AlignBottom)
         row.addStretch(1)
-        self.stats = label("avg — · range —", "caption", "Faint", mono=True)
+        self.stats = label("avg —  range —", "caption_num", "Faint")
         lay.addWidget(self.title)
         lay.addLayout(row)
         lay.addWidget(self.stats)
@@ -184,7 +184,7 @@ class Readout(QWidget):
         color = {"warn": p.warn, "fault": p.fault}.get(state, p.text if value is not None else p.text_faint)
         self.value.setStyleSheet(f"color: {color};")
         f = lambda v: theme.fmt(v, self._unit_key())  # noqa: E731
-        self.stats.setText(f"avg {f(avg)} · {f(lo)}–{f(hi)}")
+        self.stats.setText(f"avg {f(avg)}   {f(lo)}–{f(hi)}")
         self.stats.setToolTip(f"Window minimum {f(lo)}, average {f(avg)}, maximum {f(hi)} {self.unit}")
         self.setAccessibleDescription(f"{self.title.text()} {text} {self.unit}")
 

@@ -64,6 +64,8 @@ class CurvePage(Page):
         split = QSplitter(Qt.Orientation.Horizontal)
         left = Panel("Voltage / frequency (driver table)").set_flush()
         self.chart = VfChart()
+        top = session.scales()["max_mv"]
+        self.chart.set_x_range(top - 400, top)
         self.chart.watermark = session.provenance.watermark
         cap = session.capability
         if cap and cap.core_step_mhz:

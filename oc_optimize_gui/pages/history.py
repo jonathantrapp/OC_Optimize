@@ -11,6 +11,7 @@ from .. import theme
 from ..services.device import sample_from_status
 from ..widgets.chart import Series, TraceChart
 from ..widgets.common import Panel, Sheet, label
+from ..widgets.delegates import ProvenanceDelegate, mode_text, workload_text
 from .base import Page
 
 COLUMNS = ("Src", "Created (UTC)", "Kind", "Phase", "Outcome", "Knobs", "Workloads", "Duration (s)", "Note")
@@ -44,7 +45,7 @@ class TrialModel(QAbstractTableModel):
     @staticmethod
     def text(t, col):
         return (t.provenance.badge, (t.created or "")[:19].replace("T", " "), t.kind, t.phase, t.outcome,
-                t.knob_text(), " ".join(map(str, t.workloads or ())),
+                t.knob_text(), workload_text(t.workloads, hold=t.phase.endswith("-hold")),
                 "" if t.duration_s is None else f"{t.duration_s:.0f}", t.note or "")[col]
 
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
@@ -142,6 +143,7 @@ class HistoryPage(Page):
         self.proxy.setSourceModel(self.model)
         self.table = QTableView()
         self.table.setModel(self.proxy)
+        self.table.setItemDelegateForColumn(0, ProvenanceDelegate(self.table))
         self.table.setSortingEnabled(True)
         self.table.sortByColumn(1, Qt.SortOrder.DescendingOrder)
         self.table.setAlternatingRowColors(True)
@@ -177,9 +179,10 @@ class HistoryPage(Page):
         col.addStretch(1)
         self.detail.addTab(summary, "Summary")
         self.trace = _Buffer()
+        sc = session.scales()
         self.chart = TraceChart(self.trace, [
-            Series("clock_mhz", "Clock", "MHz", "trace_clock", "left", 0, 2200),
-            Series("power_w", "Power", "W", "trace_power", "right", 0, 240, 1),
+            Series("clock_mhz", "Clock", "MHz", "trace_clock", "left", 0, sc["clock_mhz"]),
+            Series("power_w", "Power", "W", "trace_power", "right", 0, sc["power_w"], 1),
         ], window_s=60, title="Trial telemetry")
         self.detail.addTab(self.chart, "Telemetry")
         self.raw = QPlainTextEdit()
@@ -194,7 +197,7 @@ class HistoryPage(Page):
 
         self.source.currentIndexChanged.connect(lambda *_: self.reload())
         for box, attr in ((self.kind, "kind"), (self.outcome, "outcome"), (self.mode, "mode")):
-            box.currentTextChanged.connect(lambda text, a=attr: self._filter(a, text))
+            box.currentIndexChanged.connect(lambda _i, b=box, a=attr: self._filter(a, b.currentData() or ""))
         self.search.textChanged.connect(lambda text: self._filter("text", text.strip()))
 
     def activated(self):
@@ -217,8 +220,9 @@ class HistoryPage(Page):
                             (self.mode, {r.provenance.badge for r in rows})):
             box.blockSignals(True)
             box.clear()
-            box.addItem("")
-            box.addItems(sorted(v for v in values if v))
+            box.addItem("All", "")
+            for v in sorted(v for v in values if v):
+                box.addItem(v, v)
             box.blockSignals(False)
         self.proxy.kind = self.proxy.outcome = self.proxy.mode = ""
         self.proxy.invalidate()
@@ -268,7 +272,8 @@ class HistoryPage(Page):
         self.sheet.set("id", t.id)
         self.sheet.set("outcome", t.outcome, getattr(p, kind) if kind else None)
         self.sheet.set("fault", record.get("fault") or "none")
-        self.sheet.set("mode", f"{record.get('mode') or t.mode} ({t.provenance.badge})")
+        self.sheet.set("mode", mode_text(record.get("mode") or t.mode))
+        self.sheet.values["mode"].setToolTip(record.get("mode") or t.mode)
         self.sheet.set("campaign", record.get("campaign") or t.campaign)
         self.sheet.set("rollback", record.get("rollback_verified_at") or "not recorded")
         self.sheet.set("gpu", record.get("uuid") or t.gpu)

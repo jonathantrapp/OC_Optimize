@@ -25,6 +25,7 @@ def parse(argv=None):
     p.add_argument("--render", type=Path, metavar="DIR", help="Render each page to PNG offscreen and exit")
     p.add_argument("--render-seconds", type=float, default=12, help="Simulated seconds before rendering")
     p.add_argument("--scale", type=float, default=1.0, help="Render scale factor (high-DPI check)")
+    p.add_argument("--size", default="1360x820", help="Render window size WxH (logical pixels)")
     p.add_argument("--jobhost", action="store_true", help=argparse.SUPPRESS)
     return p.parse_known_args(argv)
 
@@ -63,8 +64,10 @@ def render(window, app, session, out, seconds):
             session.buffer.append(device.sample())
         session.poller.sampled.emit(session.buffer.latest())
     paths = []
-    for index in range(window.nav.count()):
-        window.nav.setCurrentRow(index)
+    from .main_window import PAGES
+
+    for index in range(len(PAGES)):
+        window.select_page(index)
         page = window.stack.currentWidget()
         if isinstance(page, HistoryPage) and page.model.rowCount() and not page.table.selectionModel().hasSelection():
             page.table.selectRow(0)
@@ -73,7 +76,7 @@ def render(window, app, session, out, seconds):
         if session.buffer.latest() is not None:
             session.poller.sampled.emit(session.buffer.latest())
             app.processEvents()
-        name = window.nav.item(index).text().lower()
+        name = PAGES[index][0].lower()
         path = out / f"{index + 1:02d}-{name}.png"
         window.grab().save(str(path))
         paths.append(path)
@@ -122,7 +125,7 @@ def main(argv=None):
 
     window = MainWindow(session)
     if args.render:
-        window.resize(1360, 820)
+        window.resize(*(int(v) for v in args.size.lower().split("x")))
         window.show()
         paths = render(window, app, session, args.render, args.render_seconds)
         for path in paths:

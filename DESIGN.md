@@ -16,6 +16,10 @@ Principles, in priority order:
 
 Things we don't use: gradients, glows, drop shadows, glassmorphism, rounded "cards" floating on a background, purple or neon accents, emoji, illustration, marketing copy, decorative animation, and oversized headings.
 
+### 1.1 Mark
+
+The product mark (`oc_optimize_gui/brand.py`, drawn in code) is a stepped V/F trace climbing to a flat cap tick: the shape of a tuned curve. It is amber `#E8C547` on a graphite plate `#1C2023`, square with a 2 px radius at icon sizes, and it is the only place amber is used decoratively. It appears in the window/taskbar icon (16–256 px, `.ico` written by `brand.write_icon_files`) and at the top of the navigation rail beside the wordmark and version. No other branding is shown inside pages.
+
 ## 2. Framework decision
 
 Qt Widgets (PySide6 6.12), not Qt Quick/QML.
@@ -90,18 +94,20 @@ This is the most important visual rule in the product. There are four classes, d
 
 ## 5. Typography
 
-System fonts only. **Segoe UI Variable Text** (falling back to Segoe UI) for UI text, and **Cascadia Mono** (falling back to Consolas) for every number that can change. Sizes are in points, so Windows text scaling and per-monitor DPI apply automatically. There are no pixel font sizes.
+System fonts only. **Segoe UI Variable** with its optical cuts: Text for UI text, Display for the large live readouts and page titles, Small for captions where the platform exposes it; falling back to Segoe UI. Numbers that change use the same family with **tabular figures** (`tnum`), so columns align without switching to a monospace face. **Cascadia Mono** is used only for logs and raw JSON. Sizes are in points, so Windows text scaling and per-monitor DPI apply automatically. All roles come from `theme.font(role)`; widgets never build a `QFont` themselves.
 
 The scale is Major Second (1.125) on a 9.5 pt base. Dense data UI isn't prose: the 16 px body minimum for reading text doesn't apply to label/value sheets. 9.5 pt (≈ 12.7 px at 100 %) matches HWiNFO and GPU-Z density at desk distance, and the OS scale factor multiplies it.
 
-| Role | Size | Weight | Font | Use |
+| Role | Size | Weight / cut | Figures | Use |
 |---|---|---|---|---|
-| `caption` | 8.5 pt | 400 | UI | Axis tick labels, units, table headers, badges |
-| `body` | 9.5 pt | 400 | UI | Labels, table cells, buttons, menus |
-| `value` | 9.5 pt | 400 | Mono, tabular | Numeric cells, sheet values |
-| `section` | 10.5 pt | 600 | UI | Panel titles (uppercase is not used) |
-| `readout` | 16 pt | 400 | Mono | The four primary live readouts on Monitor |
-| `page` | 12 pt | 600 | UI | Page title in the page header strip (one per screen) |
+| `caption` | 8.5 pt | 400 | proportional | Axis tick labels, units, table headers, badges |
+| `caption_num` | 8.5 pt | 400 | tabular | Readout statistics, chart value boxes, comparison values |
+| `body` | 9.5 pt | 400 Text | proportional | Labels, table cells, buttons, menus |
+| `value` | 9.5 pt | 400 Text | tabular | Numeric cells, sheet values, spin boxes |
+| `section` | 10.5 pt | 600 | proportional | Panel titles, guided step titles (uppercase is not used) |
+| `page` | 12 pt | 600 Display | proportional | Page title in the page header strip (one per screen) |
+| `readout` | 16 pt | 350 Semilight Display | tabular | The six live readouts on Monitor |
+| `brand` | 11.5 pt | 600 Display | proportional | Wordmark in the navigation rail only |
 
 Rules:
 - Numbers are right-aligned in tables, with units in a separate column or in the header (`Clock (MHz)`), never repeated per cell.
@@ -150,7 +156,7 @@ There are no pictorial icons in navigation, which is text only.
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Navigation rail:** 132 px, text items, 28 px rows. The active item gets an `accent_dim` background and a 2 px `accent` left bar. Ctrl+1…8 switch pages.
+- **Navigation rail:** 168 px. Brand header (mark, wordmark, version) on top, then text items in three groups with small non-selectable headers: **Observe** (Monitor, History, Benchmarks), **Tune** (Optimize, Curve, Profiles, Stability), **System** (Diagnostics). The active item gets an `accent_dim` background and a 2 px `accent` left bar. Ctrl+1…8 follow this order; each item's tooltip names its shortcut, and a "Shortcuts F1" link at the foot of the rail opens the full list (F1 or Ctrl+/).
 - **Device bar:** fixed at 32 px. Its contents follow the order of importance: GPU, support level, then safety state.
 - **Fault banner:** a full-width strip under the device bar, `fault_bg` with `fault` text and the ■ glyph. Shown while the e-stop is latched, a job failed, or telemetry is lost. It states what happened, the backend's exact message, and the next step. It can't be dismissed while the condition holds.
 - Minimum window size is 1100 × 680 DIP. Below 1280 px wide, side panels collapse under the main chart.
@@ -168,6 +174,10 @@ There are no pictorial icons in navigation, which is text only.
 | **Buttons** | Primary: `accent` fill with `bg` text, at most one per view. Secondary: `surface_alt` fill + `border`. Destructive: secondary style with `fault` text; it always opens a confirmation that names the exact effect |
 | **Table** | `QTableView` with 22 px rows, alternating `surface`/`surface_alt`, no vertical gridlines, a sticky header in `caption`, and sorting on every column. The provenance badge is in column 0 |
 | **Log console** | Mono `caption`, `surface`, line-colored by level, capped at 5,000 lines |
+| **Comparison plot** | Benchmarks. One row per configuration: mean as a dot, run range as a whisker, a dashed vertical baseline line and the delta in %. Dots, not bars: the axis does not start at zero, and a bar would exaggerate a 2 % difference. Fewer than three runs draw a hollow dot labelled "indicative". A configuration with a recorded driver reset is hatched in `fault`, drawn as a cross, labelled "unstable" and ranked last whatever its speed |
+| **Chart scales** | Axis floors come from the device (`Session.scales()`): clock from its stock V/F peak, power from its board limit, voltage from its envelope or stock table. Never another card's numbers. The plot area uses the `screen` token, a step darker (dark) or lighter (light) than `surface`. The provenance watermark sits top-left inside the plot, painted over the traces; limit labels move aside instead of overlapping it |
+| **Segmented control** | Two or three checkable buttons, `Segment` style, the checked one on `surface_raised` with an `accent` border. Used for Guided / Advanced |
+| **Step list** | Guided mode. Numbered 22 px squares: filled `accent` = current step, ✓ in `ok` = done, dashed `warn` = blocked, outline = later. Only the current step's button is Primary. A step never enables an action its Advanced equivalent would refuse |
 | **Progress** | 4 px flat bar in `accent` with a text percentage and an ETA. For any job over 10 s, show the remaining time from the backend `budget` estimate |
 
 ## 9. Interaction
@@ -180,7 +190,8 @@ There are no pictorial icons in navigation, which is text only.
   - the provenance it will produce.
 
   Physical-GPU commands also require ticking "I am at the PC and supervising this run", which maps to the backend's `--supervised` flag. The GUI then starts the backend command. It never calls NVOC directly. The e-stop button is always enabled while a job runs and sends a termination request; the backend watchdog performs the rollback.
-- **Read-only mode:** on an unsupported or unverified GPU, every write-capable control is hidden behind a disabled state with a reason, such as "Writes are disabled: GA102 is not a validated target (read-only support)". Monitoring, curve viewing, history and diagnostics stay fully functional.
+- **Guided and Advanced:** Optimize opens in Guided mode (six plain-language steps: check the card, choose a goal, run the safety check, find the limits, prove a candidate, use it). Advanced shows every bound. Both views drive one controller and one console, so the confirmation dialog, supervision flag, gate and rollback are identical. The choice is remembered per data folder (`gui.ini`), not in the registry.
+- **Read-only mode:** on an unsupported or unverified GPU, every write-capable control is hidden behind a disabled state with a reason, such as "Writes are disabled: GA102 is not a validated target (read-only support)". Monitoring, curve viewing, history and diagnostics stay fully functional. The Optimize bounds form is disabled too, and the safety-envelope panel says which stops are not characterized for that chip. Profiles and results recorded on a different GPU model are shown dimmed as "reference only" and cannot be exported or validated from that card.
 - **Errors:** messages state what failed, the backend's own reason verbatim, and what to do next ("Run Diagnostics → Recover"). Never show a bare "Error" or a stack trace. The details go behind a "Show details" disclosure.
 - **Motion:** none, except progress and the live chart scroll. No transitions between pages; the switch is instant.
 - **Undo:** curve edits keep an undo stack (Ctrl+Z / Ctrl+Y). Profiles are files and are never overwritten in place; a save creates a new version.

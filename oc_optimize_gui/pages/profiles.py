@@ -17,11 +17,17 @@ from PySide6.QtWidgets import (QFileDialog, QHeaderView, QMessageBox, QPlainText
 from .. import theme
 from ..services.commands import Commands
 from ..services.evidence import collect
-from ..services.profiles import discover
+from ..services.profiles import discover, fits_curve
+from ..widgets.delegates import ProvenanceDelegate, mode_text
 from ..widgets.common import Panel, Sheet, button, label
 from ..widgets.jobs import confirm_and_run
 from ..widgets.vfchart import Curve, VfChart
 from .base import Page
+
+
+COLUMNS = ["Src", "Name", "Tier", "Cap MHz", "Cap mV", "Margin", "Mem", "Stability (holds)", "Schema"]
+NUMERIC_COLS = (3, 4, 5, 6)
+STABILITY, SCHEMA = 7, 8
 
 
 class ProfilesPage(Page):
@@ -35,10 +41,11 @@ class ProfilesPage(Page):
         self.add_header_widget(button("Refresh", self.reload, tip="Re-read profile folders (F5 refreshes safety)"))
         split = QSplitter(Qt.Orientation.Horizontal)
         list_panel = Panel("Profiles").set_flush()
-        self.model = QStandardItemModel(0, 8)
-        self.model.setHorizontalHeaderLabels(["Src", "Name", "Tier", "Cap", "Margin", "Mem", "Stability (holds)", "Schema"])
+        self.model = QStandardItemModel(0, len(COLUMNS))
+        self.model.setHorizontalHeaderLabels(COLUMNS)
         self.table = QTableView()
         self.table.setModel(self.model)
+        self.table.setItemDelegateForColumn(0, ProvenanceDelegate(self.table))
         self.table.setSortingEnabled(True)
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
@@ -52,7 +59,8 @@ class ProfilesPage(Page):
         self.table.selectionModel().selectionChanged.connect(self._selected)
         list_panel.add(self.table, 1)
         self.folders = label("", "caption", "Caption")
-        self.folders.setWordWrap(True)
+        self.folders.setContentsMargins(theme.SM, theme.XS, theme.SM, theme.XS)
+        self.folders.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         list_panel.add(self.folders)
         split.addWidget(list_panel)
 
@@ -72,6 +80,8 @@ class ProfilesPage(Page):
         col.addWidget(detail)
         curve = Panel("Curve vs stock").set_flush()
         self.chart = VfChart()
+        top = session.scales()["max_mv"]
+        self.chart.set_x_range(top - 400, top)
         self.chart.setMinimumHeight(200)
         curve.add(self.chart, 1)
         col.addWidget(curve, 1)
@@ -98,31 +108,53 @@ class ProfilesPage(Page):
         self.evidence = collect(self.session.reader(name) for name in self.session.journals)
         self.model.removeRows(0, self.model.rowCount())
         p = theme.current()
+        stock = self._stock()
+        cap = self.session.capability
+        same_model = bool(cap and cap.level == "validated")
+        here = (getattr(self.session.device, "uuid", "") or "").casefold()
+        self.matches = {}
         for row, e in enumerate(self.entries):
             d = e.data
             ev = self.evidence.get(e.name)
-            cap = (f"{d['cap_mhz']:.0f} @ {d['cap_mv']:g}" if isinstance(d.get("cap_mhz"), (int, float))
-                   and isinstance(d.get("cap_mv"), (int, float)) else "—")
-            cells = [e.provenance.badge, e.name, e.tier, cap,
-                     str(d.get("margin_mhz", "—")), f"{d.get('memory_offset_mhz', 0):+}" if d.get("memory_offset_mhz") else "0",
-                     ev.short() if ev else "—", "ok" if e.valid else "INVALID"]
+            mine = (d.get("uuid") or "").casefold() == here
+            match = mine or (same_model and fits_curve(e, stock))
+            self.matches[e.name] = (mine, match)
+            num = lambda v, f="{:g}": f.format(v) if isinstance(v, (int, float)) else "—"  # noqa: E731
+            cells = [e.provenance.badge, e.name, e.tier, num(d.get("cap_mhz"), "{:.0f}"), num(d.get("cap_mv")),
+                     num(d.get("margin_mhz")), f"{d['memory_offset_mhz']:+}" if d.get("memory_offset_mhz") else "0",
+                     ev.short() if ev else "—", "ok" if e.valid else "invalid"]
             items = [QStandardItem(c) for c in cells]
             items[0].setData(row, Qt.ItemDataRole.UserRole)
+            for col in NUMERIC_COLS:
+                items[col].setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                items[col].setFont(theme.font("value"))
             if not e.valid:
-                items[7].setForeground(p.q("fault"))
+                items[SCHEMA].setForeground(p.q("fault"))
             if ev is not None:
                 color = {"fail": "fault", "pass": "ok", "warn": "warn"}.get(ev.kind)
                 if color:
-                    items[6].setForeground(p.q(color))
-                items[6].setToolTip(ev.summary())
+                    items[STABILITY].setForeground(p.q(color))
+                items[STABILITY].setToolTip(ev.summary())
                 if ev.verdict == "unstable":
                     items[1].setToolTip(f"{e.name}: {ev.summary()}")
+            if not match:
+                for item in items[1:STABILITY]:
+                    item.setForeground(p.q("text_faint"))
+                items[1].setToolTip(f"{e.name}: made on another GPU model; shown for reference only")
             self.model.appendRow(items)
-        self.folders.setText("Folders: " + " · ".join(str(d) for d in self._dirs() if Path(d).is_dir()))
+        dirs = [str(d) for d in self._dirs() if Path(d).is_dir()]
+        self.folders.setText("Profile folders:\n" + "\n".join(dirs) if dirs else "No profile folders yet. "
+                             "Characterization writes profiles to the GUI data folder.")
         self.loaded = True
         if self.entries:
             self.table.selectRow(0)
         self._enable()
+
+    def _stock(self):
+        try:
+            return [(pt.voltage_mv, pt.frequency_mhz) for pt in self.session.device.curve()]
+        except Exception:  # DeviceError: no match without a readable curve
+            return []
 
     def _current(self):
         rows = self.table.selectionModel().selectedRows()
@@ -140,13 +172,18 @@ class ProfilesPage(Page):
         p = theme.current()
         for key in ("name", "tier", "mode", "cap", "margin", "memory", "gpu", "created", "validation"):
             self.detail.set(key, s.get(key))
+        self.detail.set("mode", mode_text(s.get("mode")))
+        self.detail.values["mode"].setToolTip(str(s.get("mode") or ""))
         uuid = (e.data.get("uuid") or "")
         here = getattr(self.session.device, "uuid", "") or ""
-        if uuid and uuid.casefold() == here.casefold():
+        mine, match = self.matches.get(e.name, (False, False))
+        if mine:
             self.detail.set("gpu", f"This GPU ({uuid[:13]}…)", p.ok)
+        elif match:
+            self.detail.set("gpu", f"Same model, another card ({uuid[:13]}…)", p.text_dim)
         elif uuid:
-            self.detail.set("gpu", f"Another GPU ({uuid[:13]}…), not this {self.session.device.info.get('name', 'GPU')}",
-                            p.warn)
+            self.detail.set("gpu", f"Another GPU model ({uuid[:13]}…): reference only", p.warn)
+        self.detail.values["gpu"].setToolTip(uuid)
         ev = self.evidence.get(e.name)
         color = {"fail": p.fault, "pass": p.ok, "warn": p.warn}.get(ev.kind) if ev else None
         self.detail.set("holds", ev.summary() if ev else "No holds recorded", color)
@@ -159,8 +196,9 @@ class ProfilesPage(Page):
                                Curve(e.name, e.points, "trace_clock", marks=e.marks())])
         cap = e.data.get("cap_mv")
         self.chart.markers = [(float(cap), f"cap {cap} mV")] if isinstance(cap, (int, float)) else []
-        lo = min((mv for mv, _ in e.points if mv >= 650), default=700)
-        self.chart.set_x_range(max(650, lo), 1100)
+        top = self.session.scales()["max_mv"]
+        lo = min((mv for mv, _ in e.points if mv >= top - 450), default=top - 400)
+        self.chart.set_x_range(max(top - 450, lo), top)
 
     def _enable(self):
         e = self._current()
@@ -172,7 +210,10 @@ class ProfilesPage(Page):
         if not self.session.writes_allowed:
             tip = self.session.write_block_reason()
         self.validate_btn.setToolTip(tip)
-        self.export_btn.setEnabled(bool(e and e.nvoc_csv))
+        match = self.matches.get(e.name, (False, False))[1] if e else False
+        self.export_btn.setEnabled(bool(e and e.nvoc_csv and match))
+        self.export_btn.setToolTip("Export the driver curve CSV for this GPU model" if match else
+                                   "Made on another GPU model: its curve does not apply to this GPU" if e else "")
         self.open_btn.setEnabled(e is not None)
 
     def _validate(self):

@@ -69,6 +69,44 @@ class Session:
     def job_gpu(self):
         return EMULATED_GPU if self.simulated else self.device.uuid
 
+    def scales(self):
+        """Chart ranges for *this* GPU: from its stock V/F table, power limit
+        and safety envelope rather than numbers of one particular card.
+        Cached; the device's limits do not change during a session."""
+        cached = getattr(self, "_scales", None)
+        if cached:
+            return cached
+        cap = self.capability
+        env = (cap.envelope if cap else {}) or {}
+        try:
+            curve = self.device.curve()
+        except Exception:  # DeviceError: fall back to the envelope alone
+            curve = []
+        max_mv = float(env.get("max_voltage_mv") or max((p.voltage_mv for p in curve), default=1100.0))
+        top = [p.frequency_mhz for p in curve if p.voltage_mv <= max_mv]
+        clock = max(top, default=0.0)
+        try:
+            limit = float(self.device.sample().power_limit_w or 0)
+        except Exception:
+            limit = 0.0
+        power = float(env.get("board_w") or limit or 0.0)
+
+        def ceil(value, step):
+            return float(-(-value // step) * step)
+
+        self._scales = {
+            "clock_mhz": ceil(clock * 1.08, 100) if clock else 2000.0,
+            "power_w": ceil(max(power, limit) * 1.1, 10) if power or limit else 250.0,
+            "max_mv": max_mv,
+            "min_mv": float(min((p.voltage_mv for p in curve if p.voltage_mv >= max_mv - 500), default=600.0)),
+            # Game-session yardsticks: the GA104 figures are the project's
+            # measured daily-profile target; other chips scale from their own
+            # stock peak and power limit rather than inheriting a 3070's.
+            "target_mhz": 2000.0 if cap and cap.chip == "GA104" else float(int(clock * 0.92 / 50) * 50 or 1500),
+            "load_w": 120.0 if cap and cap.chip == "GA104" else float(round((limit or power or 200) * 0.55 / 10) * 10),
+        }
+        return self._scales
+
     @property
     def writes_allowed(self):
         cap = self.capability
