@@ -28,6 +28,8 @@ from pathlib import Path
 from statistics import median
 
 from . import __version__, memtest, vfcurve
+from .devices import RTX_3070_FE
+from .devices import classify as classify_gpu
 from .model import ScanError
 from .nvoc import UPSTREAM, curve_deltas, utc_now
 from .safety import (
@@ -75,8 +77,8 @@ EVENT_FILTER = (
     "*[System[(Provider[@Name='Display'] and EventID=4101) or "
     "(Provider[@Name='nvlddmkm'] and (EventID=13 or EventID=14 or EventID=153))]]"
 )
-EXPECTED_PCI = 0x248410DE
-EXPECTED_SUBSYSTEM = 0x146B10DE
+EXPECTED_PCI = RTX_3070_FE.device_id
+EXPECTED_SUBSYSTEM = RTX_3070_FE.subsystem_id
 EXPECTED_DRIVER = "617.42"
 # Operating-point tolerances. Ampere V/F bins are 15 MHz apart; the voltage
 # readback is reported on a 6.25/12.5 mV grid.
@@ -143,16 +145,13 @@ class WindowsDriverEvents:
 
 
 def verify_target(info, driver_version=EXPECTED_DRIVER):
-    arch = info.get("arch", {}).get("arch")
-    ids = info.get("bus", {}).get("bus", {}).get("PciExpress", {}).get("ids", {})
-    if (
-        "RTX 3070" not in info.get("name", "") or arch != {"GA100": "GA104"}
-        or info.get("ram_type") != "GDDR6" or info.get("ram_maker") != "Samsung"
-        or not 8_000_000 <= (info.get("physical_frame_buffer") or 0) <= 8_388_608
-        or ids.get("device_id") != EXPECTED_PCI or ids.get("subsystem_id") != EXPECTED_SUBSYSTEM
-        or info.get("driver_version") != driver_version
-    ):
-        raise ControlFailure(f"Readback did not match the RTX 3070 FE GA104 Samsung target on driver {driver_version}")
+    """Experimental writes require a validated target (``devices.classify``):
+    an exact board identity whose driver V/F semantics were measured. Any
+    other GPU, however similar, is read-only."""
+    capability = classify_gpu(info, driver_version=driver_version)
+    if not capability.writes_allowed:
+        raise ControlFailure(f"Readback did not match a validated target on driver {driver_version} "
+                             f"({capability.summary()})")
     return {key: info.get(key) for key in ("name", "codename", "bios_version", "driver_version", "bus")}
 
 

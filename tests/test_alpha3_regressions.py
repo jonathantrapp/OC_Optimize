@@ -15,7 +15,7 @@ from pathlib import Path
 from oc_optimize.safety import CandidateFailure
 from oc_optimize.workloads import VRAM_KERNELS, WORKLOADS, evaluate
 
-FAKE = Path(__file__).parent / "emulator" / "fake_stressor.py"
+FAKE = Path(__file__).resolve().parents[1] / "oc_optimize" / "emulator" / "fake_stressor.py"
 ERROR = "Invalid kernel mixture argument: kernel type GEMM is not included in --kernel-types"
 
 
