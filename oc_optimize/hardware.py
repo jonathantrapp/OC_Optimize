@@ -116,6 +116,7 @@ MEMORY_TOLERANCE_MHZ = 20
 IN_TARGET_FRACTION = .8
 WARMUP_FRACTION = .25
 SAMPLE_INTERVAL_S = .5
+DRIVER_EVENT_INTERVAL_S = 5  # System-log reset query cadence inside idle/hold segments
 
 
 class WindowsDriverEvents:
@@ -810,14 +811,25 @@ class HardwareSession:
                 "configured_curve": [[p.voltage_mv, p.frequency_mhz] for p in curve]}
 
     def idle(self, record, seconds, spec, cursor):
-        """Load-transition gap: settings must survive and telemetry stay valid."""
+        """Load-transition gap: settings must survive and telemetry stay valid.
+
+        Idle segments also carry external load (benchmark and game holds), so
+        a recovered driver reset is looked for during the segment, not only
+        after it: on 2026-12-07 a TDR in a game left a 30-minute hold running
+        with the candidate still applied (telemetry never dropped and the
+        settings survived the reset)."""
         end = time.monotonic() + seconds
+        next_event_check = time.monotonic() + DRIVER_EVENT_INTERVAL_S
         while time.monotonic() < end:
             sample = self.sample(cursor)
             sample["workload"] = "idle"
             record["samples"].append(sample)
             raise_for_telemetry(sample, self.envelope, factory_limit_w=self.baseline.factory_limit_w)
             self.guard(record["id"])
+            if time.monotonic() >= next_event_check:
+                if self.events.cursor() != cursor:
+                    raise DriverReset("New Windows display-driver reset event")
+                next_event_check = time.monotonic() + DRIVER_EVENT_INTERVAL_S
             self.sleep(SAMPLE_INTERVAL_S)
         if spec.experimental:
             self.verify_applied(spec, curve_core_mhz=record["readback"]["curve_core_mhz"])

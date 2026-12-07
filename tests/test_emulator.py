@@ -15,7 +15,7 @@ from contextlib import closing
 from argparse import Namespace
 from unittest.mock import patch
 
-from emulator_support import GPU, MEMTEST, NVOC, PREFIX, STRESSOR, Emulator, FakeEvents
+from emulator_support import GPU, MEMTEST, NVOC, PREFIX, STRESSOR, Emulator, FakeEvents, gpu
 
 from oc_optimize import campaigns, hwreport
 from oc_optimize.hardware import HardwareSession, TrialSpec, journal, recover
@@ -80,6 +80,28 @@ class TrialFaultTests(EmulatorCase):
         point = session.baseline.curve[0]["index"]
         with self.assertRaisesRegex(ValueError, "one delta table"):
             TrialSpec("trial", "combined", ("idle@3",), 3, core_mhz=-30, points={point: 15})
+
+    def test_driver_reset_during_an_idle_hold_stops_it_at_once(self):
+        # 2026-12-07: a game TDR during a 30-minute benchmark hold left the
+        # candidate applied; the reset must end the hold within one check.
+        session = self.session(references=())
+        sleeps = []
+
+        def sleep(_seconds):
+            sleeps.append(_seconds)
+            if len(sleeps) == 1:
+                with gpu.State(self.emu.state) as data:
+                    data["events"] += 1
+
+        session.sleep = sleep
+        with patch("oc_optimize.hardware.DRIVER_EVENT_INTERVAL_S", 0):
+            started = time.monotonic()
+            record = session.trial(TrialSpec("trial", "core", ("idle@30",), 30, core_mhz=-30))
+        self.assertEqual(record["outcome"], "driver_reset")
+        self.assertIn("display-driver reset", record["fault"])
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertLessEqual(len([s for s in record["samples"] if s.get("workload") == "idle"]), 3)
+        self.assert_stock()
 
     def test_unstable_candidate_is_rejected_then_clean_baseline_is_verified(self):
         session = self.session()
