@@ -375,6 +375,39 @@ class EmulatedCampaignTrialTests(unittest.TestCase):
         self.assertEqual(self.emu.read()["points"], {})
 
 
+class ClockVoltageSkewTests(unittest.TestCase):
+    """Trial 229: the averaged clock and the instantaneous voltage of one sample
+    describe different moments under bursty load. 15 of 217 samples read above
+    the curve at their own voltage; none does at the highest voltage of the
+    clock's averaging window."""
+
+    def setUp(self):
+        self.capture = json.loads((Path(__file__).parent /
+                                   "fixtures/ga104-profile-clock-voltage-skew.json").read_text())
+        self.expect = {"curve": [tuple(p) for p in self.capture["curve"]],
+                       "max_voltage_mv": self.capture["max_voltage_mv"]}
+
+    def test_measured_skew_is_not_an_over_curve_failure(self):
+        _, problem = operating_point(self.capture["samples"], self.expect, None, 220.0)
+        self.assertIsNone(problem)
+
+    def test_clock_above_the_curve_across_the_whole_window_still_fails(self):
+        samples = [dict(s) for s in self.capture["samples"]]
+        for s in samples[100:104]:
+            s["clock_mhz"] = 2200.0 + samples.index(s)  # refreshed, above the 2085 MHz top at any voltage
+        _, problem = operating_point(samples, self.expect, None, 220.0)
+        self.assertIsNotNone(problem)
+        self.assertIn("above the applied V/F curve", problem[1])
+
+    def test_stale_clock_reaches_back_only_over_identical_readings(self):
+        from oc_optimize.hardware import window_voltage
+        s = [{"clock_mhz": 2000.0, "voltage_mv": 1050.0}, {"clock_mhz": 2075.0, "voltage_mv": 950.0},
+             {"clock_mhz": 2075.0, "voltage_mv": 987.5}, {"clock_mhz": 1900.0, "voltage_mv": 900.0}]
+        self.assertEqual(window_voltage(s, 2), 1050.0)  # stale: back over sample 1 to its predecessor
+        self.assertEqual(window_voltage(s, 3), 987.5)   # refreshed: previous sample only
+        self.assertEqual(window_voltage(s, 0), 1050.0)
+
+
 class MemtestDurationTests(unittest.TestCase):
     """memtest_vulkan v0.5.0 ends its standard test ~280 s after launch and idles
     at its prompt; a 300 s window sampled that tail and failed P0 verification

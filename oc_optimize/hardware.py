@@ -351,6 +351,26 @@ def sensor_limits_match(baseline, current, shift_mhz):
     return True
 
 
+def window_voltage(samples, i):
+    """Highest voltage over the interval sample ``i``'s clock describes.
+
+    The reported clock is an average since the previous refresh; the voltage is
+    an instantaneous reading. Under bursty load the card crosses several curve
+    points within one interval, so an averaged clock pairs with whichever
+    voltage was momentarily read (trial 229: 2092 MHz "at" 906 mV on a curve
+    that tops out at 2085 MHz from 1037.5 mV). The interval reaches back to the
+    previous sample, and further over readings whose clock did not refresh
+    (identical value). A clock above the curve at the window's highest voltage
+    still fails."""
+    voltage, j = samples[i]["voltage_mv"], i
+    while j > 0 and samples[j]["clock_mhz"] == samples[j - 1]["clock_mhz"]:
+        j -= 1
+        voltage = max(voltage, samples[j]["voltage_mv"])
+    if j > 0:
+        voltage = max(voltage, samples[j - 1]["voltage_mv"])
+    return voltage
+
+
 def operating_point(samples, expect, configured=None, limit_w=None):
     """Summarize loaded samples after warm-up and test them against ``expect``.
 
@@ -415,7 +435,8 @@ def operating_point(samples, expect, configured=None, limit_w=None):
             return summary, (ControlFailure, f"{len(over)} of {len(samples)} samples ran above the requested "
                                              f"{ceiling} MHz (peak {max(over)} MHz)")
     if "curve" in expect:
-        over = [s for s in samples if (target := curve_target(expect["curve"], s["voltage_mv"])) is not None
+        over = [s for i, s in enumerate(samples)
+                if (target := curve_target(expect["curve"], window_voltage(samples, i))) is not None
                 and s["clock_mhz"] > target + CLOCK_TOLERANCE_MHZ]
         if over:
             return summary, (ControlFailure, f"{len(over)} of {len(samples)} samples ran above the applied V/F curve")
