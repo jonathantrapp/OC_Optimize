@@ -49,6 +49,7 @@ class Workload:
     description: str = ""
     program: str = "stressor"
     min_seconds: int = 3
+    max_seconds: int = 3600
 
     def command(self, gpu, seconds, verdict_path):
         args = ["--gpu-uuid", gpu[4:], "--duration", str(seconds), *self.arguments]
@@ -86,6 +87,7 @@ WORKLOADS = {
     "mixed": Workload("mixed", (*CUDA_BASE, "--vulkan"), graphics=True,
                       description="CUDA validation with concurrent Vulkan rendering"),
     "memtest": Workload("memtest", (), verdict=False, program="memtest", min_seconds=memtest.MIN_SECONDS,
+                        max_seconds=memtest.MAX_SECONDS,
                         description="memtest_vulkan VRAM pattern test with P0 bandwidth"),
 }
 

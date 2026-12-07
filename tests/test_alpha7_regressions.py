@@ -375,6 +375,19 @@ class EmulatedCampaignTrialTests(unittest.TestCase):
         self.assertEqual(self.emu.read()["points"], {})
 
 
+class MemtestDurationTests(unittest.TestCase):
+    """memtest_vulkan v0.5.0 ends its standard test ~280 s after launch and idles
+    at its prompt; a 300 s window sampled that tail and failed P0 verification
+    (trial 186, 2026-12-07). Longer segments are refused before any write."""
+
+    def test_memtest_segment_longer_than_its_standard_test_is_refused(self):
+        from oc_optimize.hardware import parse_entry
+        self.assertEqual(parse_entry("memtest@240", 30), ("memtest", 240))
+        with self.assertRaisesRegex(ValueError, "at most 270"):
+            parse_entry("memtest@300", 30)
+        self.assertEqual(parse_entry("mixed@1800", 30), ("mixed", 1800))
+
+
 class VramVerdictTests(unittest.TestCase):
     """Stock VRAM reference of the first alpha.7 gate (trial 4ba5ef93...)."""
 

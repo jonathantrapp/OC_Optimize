@@ -39,6 +39,10 @@ PASSED = "memtest_vulkan: no any errors, testing PASSed."
 ERRORS = ("ERRORS FOUND", "Error found", "runtime error", "early exit")
 MIN_INTERVAL_S = 20
 MIN_SECONDS = 40  # one full 30 s interval after the 1 s and 5 s warm-up reports
+# v0.5.0 runs a standard 5-minute test and then idles at its prompt: measured
+# 2026-12-07, P0 load ended ~280 s after launch. A longer window samples the
+# idle tail and fails the P0 verification, so segments stay below it.
+MAX_SECONDS = 270
 
 
 def sha256(path):

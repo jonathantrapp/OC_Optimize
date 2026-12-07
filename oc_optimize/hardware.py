@@ -298,6 +298,8 @@ def parse_entry(entry, default_seconds):
         raise ValueError("Workload segments must last 3–3600 seconds")
     if name != "idle" and seconds < WORKLOADS[name].min_seconds:
         raise ValueError(f"The {name} workload needs at least {WORKLOADS[name].min_seconds} seconds")
+    if name != "idle" and seconds > WORKLOADS[name].max_seconds:
+        raise ValueError(f"The {name} workload runs at most {WORKLOADS[name].max_seconds} seconds per segment")
     return name, seconds
 
 
