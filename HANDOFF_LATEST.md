@@ -32,3 +32,20 @@
 
 ## Next action
 Suite → build (`D:\OC-Alpha7-build\build.ps1`) → install → VRAM scan with `--memtest-vulkan %USERPROFILE%\Downloads\memtest_vulkan-v0.5.0.exe --memory-max-mhz 1200` → detailed V/F (Stage D) → profiles → validation → release.
+
+## Update 2026-12-07 (overnight, no GPU writes)
+- Commits on release/alpha.7 (not pushed): 452a597 memtest lock, fd0fb9b bounded load drift, 727c055 sensor-limit curve shift, 3005d6b `cuda-check` health reference (stock-throughput discrepancy: `cuda` random kernel mix made TFLOPS swing 0.107–0.259). 181 tests pass.
+- V/F result: +150 is the intermittent edge for 875–1062.5 mV (0x116 BSOD at 937.5 and 1000 mV confirm). 1075 mV +135 stretched to 96.7 %. Journal: `D:\OC-work\exp\journal.json`.
+- Profiles (read-only build, `D:\OC-work\exp\buildprofiles.py`, memory via `OC_MEM_MHZ`): `local\profiles-alpha7\` perf-1050mV-m30 (2085 target, primary), -m45 (2070), balanced-1012mV-m30 (2055), efficiency-975mV-m30 (2025). Each has `.deltas.json` for `D:\OC-work\exp\abprofile.py` (dry-run OK on a copy of the AB cfg).
+- Memory: memtest bandwidth plateaus at +1000 (503.3 GB/s) vs +1100 (500.5); pending longer A/B.
+- Power research: keep 220 W; 240 W only if game holds show power limiting, with HWiNFO slot/12V logging. Details in `D:\OC-work\MORNING_REPORT.md`.
+- Morning jobs staged in `D:\OC-work\morning\` (40 recover, 41 mem A/B + soak, 42 rebuild+validate perf-m30→m45, 43 benchmark holds via `D:\OC-work\exp\hold.py`, 44 Afterburner Profile 3). Run only supervised.
+- Deferred supervised work: offsets above +150, fine 6.25 mV sweep, 240 W with HWiNFO, gaming-temperature (≥70 °C) behavior.
+
+## Update 2026-12-07 evening (alpha.7 wrap-up, no GPU writes)
+- Daily profile: **perf-1050mV-m45** in MSI Afterburner Profile 3 (verified 0/127 curve mismatches, +1000 mem, 220 W, empty [Startup]). Profile 5 (user undervolt) is the fallback. perf-m30 is **unstable** (game TDRs, also with stock memory). Details: `D:\OC-work\RESULTS_2026-12-07.md`, `docs/RELEASE_NOTES_alpha7.md`.
+- Commits on release/alpha.7 (not pushed): add057a (driver-reset check during idle/hold), 03b3cf3 (release notes, README status). 186 tests pass (`python -m unittest discover -s tests`, ~10.5 min).
+- Local release artifacts: `D:\OC-Alpha7-build\release\` (`oc-optimize-windows-x64.zip`, `oc-optimize-v0.1.0-alpha.7-source.zip`, `SHA256SUMS`, `RELEASE_NOTES.md`, `COMMIT`), built by `D:\OC-Alpha7-build\release.ps1` from a clean `git archive` of HEAD; frozen doctor and self-test passed. Not published: pushing the branch, tagging and the PR wait for the user's go-ahead (CI's release job publishes tags).
+- Pending user decision: rolling 1–2 s average for the board-power stop (a single 220.07 W sample stopped a hold). Not implemented.
+- Supervised work still open: memory sweep (+500…+1100), 850–925 mV fine sweep, Forza m45 vs Profile 5 (same session, DLSS 5 off), BeamNG. Plan: `D:\OC-work\TONIGHT_PLAN.md`.
+- Next version work happens on branch `dev/0.2` (multi-GPU capability model, PySide6 GUI `oc_optimize_gui`, `DESIGN.md`).
