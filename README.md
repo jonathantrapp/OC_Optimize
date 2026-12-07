@@ -2,7 +2,7 @@
 
 OC Optimize characterizes and tunes an NVIDIA GPU's voltage/frequency (V/F) curve and memory clock under supervision, built on a guarded build of [NVOC v0.3.1-alpha.1](https://github.com/Skyworks-Neo/nvoc/tree/v0.3.1-alpha.1). The target is a Windows 11 x64 RTX 3070 Founders Edition (GA104, Samsung 8 GB GDDR6) on NVIDIA driver 617.42.
 
-> **Status.** The hardware paths are implemented and tested end to end against a test-only GPU emulator and with fault injection. **No physical GPU has been tested with this version yet.** Treat your first run as integration validation, using the [supervised Windows procedure](docs/windows-validation.md). Results from a GPU are labelled `HARDWARE_MEASURED`; results from the test-only GPU emulator are labelled `EMULATED`; simulator output is labelled `SIMULATED`.
+> **Status (alpha.7).** The hardware paths are tested end to end against a test-only GPU emulator, with fault injection. Alpha.7 is also the first version run on the physical target card: one RTX 3070 FE on driver 617.42, under supervision. See [docs/RELEASE_NOTES_alpha7.md](docs/RELEASE_NOTES_alpha7.md) for what was measured, including a profile that passed compute validation but crashed in games. On any other setup, treat your first run as integration validation and follow the [supervised Windows procedure](docs/windows-validation.md). Results from a GPU are labelled `HARDWARE_MEASURED`; results from the test-only GPU emulator are labelled `EMULATED`; simulator output is labelled `SIMULATED`.
 
 ## What it does on hardware
 

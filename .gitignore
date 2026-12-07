@@ -6,3 +6,5 @@ __pycache__/
 /out/
 /local/
 /dist/
+/oc-optimize.spec
+/.venv/
