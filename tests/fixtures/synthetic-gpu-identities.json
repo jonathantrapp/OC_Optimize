@@ -1,0 +1,15 @@
+{
+  "_note": "SYNTHETIC identities for classification and refusal tests. Not measurements, not support claims and not authorization: every entry must stay read-only. IDs are hex strings; device IDs are public PCI IDs or placeholders (RTX 5070); subsystem IDs are placeholders.",
+  "cards": [
+    {"label": "RTX 2060 (Turing)", "name": "NVIDIA GeForce RTX 2060", "codename": "TU106", "family": "TU100", "architecture": "Turing", "device_id": "0x1F0810DE", "subsystem_id": "0x12345678", "ram_maker": "Micron", "mib": 6144},
+    {"label": "RTX 2080 SUPER (Turing)", "name": "NVIDIA GeForce RTX 2080 SUPER", "codename": "TU104", "family": "TU100", "architecture": "Turing", "device_id": "0x1E8110DE", "subsystem_id": "0x12345678", "ram_maker": "Samsung", "mib": 8192},
+    {"label": "RTX 3060 (Ampere)", "name": "NVIDIA GeForce RTX 3060", "codename": "GA106", "family": "GA100", "architecture": "Ampere", "device_id": "0x250310DE", "subsystem_id": "0x12345678", "ram_maker": "Samsung", "mib": 12288},
+    {"label": "RTX 3070 Ti (Ampere, same chip)", "name": "NVIDIA GeForce RTX 3070 Ti", "codename": "GA104", "family": "GA100", "architecture": "Ampere", "device_id": "0x248210DE", "subsystem_id": "0x12345678", "ram_maker": "Micron", "mib": 8192},
+    {"label": "RTX 3090 (Ampere)", "name": "NVIDIA GeForce RTX 3090", "codename": "GA102", "family": "GA100", "architecture": "Ampere", "device_id": "0x220410DE", "subsystem_id": "0x12345678", "ram_maker": "Micron", "mib": 24576},
+    {"label": "RTX 4070 (Ada)", "name": "NVIDIA GeForce RTX 4070", "codename": "AD104", "family": "AD100", "architecture": "Ada Lovelace", "device_id": "0x278610DE", "subsystem_id": "0x12345678", "ram_maker": "Micron", "mib": 12288},
+    {"label": "RTX 4090 (Ada)", "name": "NVIDIA GeForce RTX 4090", "codename": "AD102", "family": "AD100", "architecture": "Ada Lovelace", "device_id": "0x268410DE", "subsystem_id": "0x12345678", "ram_maker": "Micron", "mib": 24576},
+    {"label": "RTX 5070 (Blackwell)", "name": "NVIDIA GeForce RTX 5070", "codename": "GB205", "family": "GB200", "architecture": "Blackwell", "device_id": "0x2F0410DE", "subsystem_id": "0x12345678", "ram_maker": "Samsung", "mib": 12288},
+    {"label": "RTX 5090 (Blackwell)", "name": "NVIDIA GeForce RTX 5090", "codename": "GB202", "family": "GB200", "architecture": "Blackwell", "device_id": "0x2B8510DE", "subsystem_id": "0x12345678", "ram_maker": "Samsung", "mib": 32768},
+    {"label": "RTX 3070 partner board (Ampere, same chip and memory)", "name": "NVIDIA GeForce RTX 3070", "codename": "GA104", "family": "GA100", "architecture": "Ampere", "device_id": "0x248410DE", "subsystem_id": "0x39071462", "ram_maker": "Samsung", "mib": 8192}
+  ]
+}

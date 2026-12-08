@@ -80,6 +80,9 @@ EVENT_FILTER = (
 EXPECTED_PCI = RTX_3070_FE.device_id
 EXPECTED_SUBSYSTEM = RTX_3070_FE.subsystem_id
 EXPECTED_DRIVER = "617.42"
+# A workload that has not exited this long after its duration is hung.
+WORKLOAD_GRACE_S = 45
+
 # Operating-point tolerances. Ampere V/F bins are 15 MHz apart; the voltage
 # readback is reported on a 6.25/12.5 mV grid.
 VOLTAGE_TOLERANCE_MV = 12.5
@@ -865,7 +868,7 @@ class HardwareSession:
                 record.setdefault("memtest_sha256", digest)
             else:
                 command = [*self.stressor, *workload.command(self.driver.gpu, seconds, verdict_path)]
-            deadline = time.monotonic() + seconds + 45
+            deadline = time.monotonic() + seconds + WORKLOAD_GRACE_S
             started = time.monotonic()
             stopping = False
             with (temp / "stdout.log").open("wb") as log, (temp / "stderr.log").open("wb") as err:

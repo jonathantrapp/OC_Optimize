@@ -117,12 +117,14 @@ def main(args):
         if command == "get-uuid":
             envelope(command, state["uuid"])
         elif command == "get-info":
+            # ``identity`` (tests only) presents another synthetic card to the
+            # classification and target checks.
             envelope(command, {
                 "name": "NVIDIA GeForce RTX 3070", "codename": "GA104", "bios_version": "94.04.25.00.6F",
                 "driver_version": state["driver"], "arch": {"arch": {"GA100": "GA104"}}, "ram_type": "GDDR6",
                 "ram_maker": "Samsung", "physical_frame_buffer": 8388608, "emulated": True,
                 "bus": {"bus": {"PciExpress": {"ids": {"device_id": 0x248410DE, "subsystem_id": 0x146B10DE}}}},
-            })
+            } | state.get("identity", {}))
         elif command == "get-status":
             envelope(command, status(state))
         elif command == "get-settings":
