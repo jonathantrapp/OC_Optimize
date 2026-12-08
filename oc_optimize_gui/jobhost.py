@@ -43,12 +43,20 @@ def _detach_stdin():
 
 
 def _watch_stdin(stream):
-    with stream:
-        for line in stream:
-            if line.strip() == "stop":
-                print("OC Optimize GUI: stop requested; the backend restores stock before exiting", flush=True)
-                _thread.interrupt_main()
-                return
+    """A ``stop`` line, or the GUI going away (end of file: the GUI exited or
+    crashed and its pipe closed), interrupts the backend like Ctrl+C. A
+    supervised hardware job must not keep running with no one watching it."""
+    reason = "GUI closed or lost; stopping"
+    try:
+        with stream:
+            for line in stream:
+                if line.strip() == "stop":
+                    reason = "stop requested"
+                    break
+    except (OSError, ValueError):
+        pass  # a broken pipe is the same as the GUI going away
+    print(f"OC Optimize GUI: {reason}; the backend restores stock before exiting", flush=True)
+    _thread.interrupt_main()
 
 
 def run_emulated(state_dir, argv):

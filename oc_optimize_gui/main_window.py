@@ -346,6 +346,28 @@ class MainWindow(QMainWindow):
                 self.session.poller.start()
         super().changeEvent(event)
 
+    CLOSE_WAIT_S = 120
+
+    def _stop_before_close(self):
+        """Request the stop and wait (visibly) for the backend to restore and
+        verify stock, so the result is not lost with the window. If it takes
+        longer, the job host still finishes the rollback on its own and the
+        journal records it."""
+        from PySide6.QtCore import QCoreApplication, QEventLoop
+        from PySide6.QtWidgets import QProgressDialog
+
+        runner = self.session.runner
+        runner.request_stop()
+        dialog = QProgressDialog("Waiting for the backend to restore and verify stock…", None, 0, 0, self)
+        dialog.setWindowTitle("Stopping")
+        dialog.setMinimumDuration(0)
+        dialog.show()
+        deadline = time.monotonic() + self.CLOSE_WAIT_S
+        while runner.running and time.monotonic() < deadline:
+            QCoreApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 100)
+            runner.wait_stopped(0.1)
+        dialog.close()
+
     def closeEvent(self, event):
         if self.session.runner.running:
             from PySide6.QtWidgets import QMessageBox
@@ -357,6 +379,7 @@ class MainWindow(QMainWindow):
             if answer != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
+            self._stop_before_close()
         self.slow.stop()
         self.session.close()
         super().closeEvent(event)

@@ -121,9 +121,11 @@ class JobRunner(QObject):
         )
         self.spec, self.started_at, self.stop_requested_at = spec, time.monotonic(), None
         self.line.emit(f"$ {spec.display()}", "host")
-        for stream, name in ((self.process.stdout, "out"), (self.process.stderr, "err")):
-            threading.Thread(target=self._pump, args=(stream, name), daemon=True).start()
-        threading.Thread(target=self._wait, args=(self.process, spec), daemon=True).start()
+        pumps = [threading.Thread(target=self._pump, args=(stream, name), daemon=True)
+                 for stream, name in ((self.process.stdout, "out"), (self.process.stderr, "err"))]
+        for pump in pumps:
+            pump.start()
+        threading.Thread(target=self._wait, args=(self.process, spec, pumps), daemon=True).start()
         self.started.emit(spec)
 
     def _pump(self, stream, name):
@@ -131,10 +133,28 @@ class JobRunner(QObject):
             self.line.emit(text.rstrip("\r\n"), name)
         stream.close()
 
-    def _wait(self, process, spec):
+    def _wait(self, process, spec, pumps=()):
         code = process.wait()
         elapsed = time.monotonic() - (self.started_at or time.monotonic())
+        # Deliver every output line (the backend's last words are its verdict)
+        # before reporting the exit, then release the stdin pipe.
+        for pump in pumps:
+            pump.join(timeout=5)
+        try:
+            process.stdin.close()
+        except OSError:
+            pass
         self.finished.emit(spec, code, elapsed)
+
+    def wait_stopped(self, timeout_s):
+        """Block until the running job exits (after ``request_stop``)."""
+        if self.process is None:
+            return True
+        try:
+            self.process.wait(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            return False
+        return True
 
     def request_stop(self):
         """Graceful stop: the backend handles it like Ctrl+C and restores stock."""

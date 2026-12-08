@@ -429,27 +429,42 @@ class EmulatedJobTests(unittest.TestCase):
         from oc_optimize.emulator.support import GPU
 
         gate = self.host("hardware-integration-test", "--gpu", GPU, "--supervised", "--out", str(self.dir / "g.json"))
-        out, _ = gate.communicate(timeout=600)
+        # Read to the end without closing stdin: end of file on the host's
+        # stdin means the GUI went away, which stops the job.
+        out = gate.stdout.read()
+        gate.wait(timeout=600)
         self.assertEqual(gate.returncode, 0, out[-2000:])
         self.assertIn("Integration test PASSED", out)
 
-        scan = self.host("hardware-vf-scan", "--gpu", GPU, "--supervised", "--voltage-points", "3",
-                         "--offset-min-mhz", "-30", "--offset-max-mhz", "60", "--screen-seconds", "20",
-                         "--out", str(self.dir / "vf.json"))
+        # 1) An explicit stop line; 2) the GUI disappearing (pipe closed, no
+        # stop line), e.g. a crash. Both must stop the scan and restore stock.
+        for how in ("stop line", "GUI lost"):
+            scan = self.host("hardware-vf-scan", "--gpu", GPU, "--supervised", "--voltage-points", "3",
+                             "--offset-min-mhz", "-30", "--offset-max-mhz", "60", "--screen-seconds", "20",
+                             "--out", str(self.dir / "vf.json"))
+            self.wait_for_screening(scan)
+            if how == "stop line":
+                scan.stdin.write("stop\n")
+                scan.stdin.flush()
+            scan.stdin.close()
+            out = scan.stdout.read()
+            scan.wait(timeout=300)
+            self.assertEqual(scan.returncode, 130, f"{how}: {out[-1500:]}")
+            self.assertIn("restores stock", out)
+            self.assert_stock()
+
+    def wait_for_screening(self, scan):
         deadline = time.monotonic() + 300
         seen = []
         for line in scan.stdout:
             seen.append(line)
             if "vf-screen" in line and "MHz" in line:
-                break
+                return
             self.assertLess(time.monotonic(), deadline, "scan never started screening")
-        else:
-            scan.wait(timeout=60)
-            self.fail(f"scan exited ({scan.returncode}) before screening:\n" + "".join(seen)[-2000:])
-        scan.stdin.write("stop\n")
-        scan.stdin.flush()
-        out, _ = scan.communicate(timeout=300)
-        self.assertEqual(scan.returncode, 130, "".join(seen)[-1500:] + out[-1500:])
+        scan.wait(timeout=60)
+        self.fail(f"scan exited ({scan.returncode}) before screening:\n" + "".join(seen)[-2000:])
+
+    def assert_stock(self):
         state = self.gpu_state()
         self.assertEqual(state["offsets"], {"core": 0, "memory": 0})
         self.assertFalse(state["points"])
