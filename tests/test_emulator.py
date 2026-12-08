@@ -316,7 +316,10 @@ class CampaignTests(EmulatorCase):
         campaigns.vram_scan(self.emu.args(
             memory_max_mhz=1200, memory_min_mhz=0, memory_step_mhz=50, screen_seconds=40, soak_minutes=5,
             regression_pct=1.5, margin_mhz=50, max_trials=40, resume=None, out=self.emu.path / "vram.json",
-            memtest_vulkan=MEMTEST, _memtest_prefix=PREFIX, _time_scale=.01, _no_watchdog=True))
+            # .03: a 40 s screen must span several 0.5 s telemetry samples. At .01 (0.4 s) a screen
+            # yields ~4 samples, so the one trailing P8 sample memtest_vulkan leaves while it writes its
+            # verdict drops P0 coverage to 75 %, under the 80 % the backend requires.
+            memtest_vulkan=MEMTEST, _memtest_prefix=PREFIX, _time_scale=.03, _no_watchdog=True))
         vram = json.loads((self.emu.path / "vram.json").read_text())
         # Synthetic truth: errors above 900, error-correction slowdown above 750.
         self.assertLessEqual(vram["screened_stable_mhz"], 900)
