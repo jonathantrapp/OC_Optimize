@@ -17,6 +17,13 @@ from oc_optimize.model import ScanError  # noqa: E402
 from oc_optimize.vf import outcome_line  # noqa: E402
 
 
+try:
+    import PySide6  # noqa: F401
+    HAVE_QT = True
+except ImportError:
+    HAVE_QT = False
+
+
 class OutcomeLineTests(unittest.TestCase):
     def test_inconclusive_trial_names_its_reason(self):
         line = outcome_line({"outcome": "limit", "fault": "Hotspot reached the 93 °C stop threshold"})
@@ -60,6 +67,7 @@ class CorruptedJournalTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), garbage)
 
 
+@unittest.skipUnless(HAVE_QT, "PySide6 not installed")
 class PendingBannerTests(unittest.TestCase):
     def window(self, running):
         from oc_optimize_gui.main_window import MainWindow

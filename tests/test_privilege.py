@@ -30,6 +30,13 @@ def physical_args(**values):
     return Namespace(**base)
 
 
+try:
+    import PySide6  # noqa: F401
+    HAVE_QT = True
+except ImportError:
+    HAVE_QT = False
+
+
 class Reached(Exception):
     """Raised by a patched step to prove the command got past the preflight."""
 
@@ -93,6 +100,7 @@ class CommandPreflightTests(unittest.TestCase):
         self.assertTrue(emu.read()["offsets"] == {"core": 0, "memory": 0})
 
 
+@unittest.skipUnless(HAVE_QT, "PySide6 not installed")
 class GuiPreflightTests(unittest.TestCase):
     def setUp(self):
         from PySide6.QtWidgets import QApplication
