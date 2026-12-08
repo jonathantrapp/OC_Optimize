@@ -150,7 +150,7 @@ def main(argv=None):
             print(path)
         window.close()
         return 0
-    window.resize(1360, 840)
+    window.restore_window()
     window.show()
     session.poller.start()
     return app.exec()

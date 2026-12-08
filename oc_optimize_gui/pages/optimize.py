@@ -314,6 +314,9 @@ class OptimizePage(Page):
         state = self.session.safety()
         gate = state.gate
         self.step_state["gate"].set(*(("pass", f"passed {gate['created'][:16].replace('T', ' ')}") if gate and gate["passed"]
+                                      else ("running", "running") if gate and not gate.get("finished", True)
+                                      and self.session.runner.running
+                                      else ("warn", "interrupted") if gate and not gate.get("finished", True)
                                       else ("fail", "failed") if gate else ("pending", "not run")))
         results = reader.results() if reader else []
         mine = [r for r in results if (r["payload"].get("mode") or "") in ("EMULATED", "HARDWARE_MEASURED")]

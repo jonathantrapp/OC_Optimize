@@ -217,6 +217,7 @@ class ArbitrationTests(unittest.TestCase):
                 f"with GpuArbiter({GPU!r}).{kind}():\n print('held', flush=True)\n time.sleep({seconds})\n")
         process = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True, cwd=ROOT,
                                    env={**os.environ, "PYTHONPATH": str(ROOT)})
+        self.addCleanup(process.stdout.close)  # cleanups run last-in first-out: wait, then close
         self.addCleanup(process.wait, 30)
         self.assertEqual(process.stdout.readline().strip(), "held")
         return process

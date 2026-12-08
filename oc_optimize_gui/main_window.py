@@ -114,6 +114,8 @@ class DeviceBar(QWidget):
             self.gate.set("pending", "No gate")
         elif gate["passed"]:
             self.gate.set("pass", f"Gate passed {gate['created'][:10]}")
+        elif not gate.get("finished", True):
+            self.gate.set(*(("running", "Gate running") if job_running else ("warn", "Gate interrupted")))
         else:
             self.gate.set("fail", "Gate failed")
         self.job.set("running" if job_running else "pending", "Job running" if job_running else "Idle")
@@ -297,7 +299,9 @@ class MainWindow(QMainWindow):
                                    "Open Diagnostics")
         elif self.telemetry_lost:
             self.banner.show_fault("Telemetry lost.", self.telemetry_lost, "Open Diagnostics", "fail")
-        elif state.pending:
+        elif state.pending and not self.session.runner.running:
+            # While a job runs its in-flight trial is pending by design; only
+            # a pending trial left behind once no job runs needs Recover.
             self.banner.show_fault("Trial left pending.",
                                    f"{len(state.pending)} trial(s) have no verified rollback. Run Recover before any "
                                    "other hardware command.", "Open Diagnostics", "warn")
@@ -368,6 +372,25 @@ class MainWindow(QMainWindow):
             runner.wait_stopped(0.1)
         dialog.close()
 
+    def _settings(self):
+        from PySide6.QtCore import QSettings
+
+        return QSettings(str(self.session.work / "gui.ini"), QSettings.Format.IniFormat)
+
+    def restore_window(self):
+        """Size, position and page from the last session (a geometry that no
+        longer fits any screen is ignored by Qt and the default size kept)."""
+        settings = self._settings()
+        geometry = settings.value("window/geometry")
+        if geometry is None or not self.restoreGeometry(geometry):
+            self.resize(1360, 840)
+        try:
+            page = int(settings.value("window/page", 0))
+        except (TypeError, ValueError):
+            page = 0
+        if 0 <= page < self.stack.count():
+            self.select_page(page)
+
     def closeEvent(self, event):
         if self.session.runner.running:
             from PySide6.QtWidgets import QMessageBox
@@ -380,6 +403,8 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             self._stop_before_close()
+        self._settings().setValue("window/geometry", self.saveGeometry())
+        self._settings().setValue("window/page", self.stack.currentIndex())
         self.slow.stop()
         self.session.close()
         super().closeEvent(event)

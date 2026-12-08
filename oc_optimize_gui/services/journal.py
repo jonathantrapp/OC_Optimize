@@ -113,7 +113,10 @@ class JournalReader:
         result = []
         for gpu, created, passed, record in rows:
             data = _json(record, {})
+            # A gate row exists from its start; ``finished`` is written only
+            # when it ends (passed or failed). Unfinished: running or killed.
             result.append({"gpu": gpu, "created": created, "passed": bool(passed), "mode": data.get("mode"),
+                           "finished": bool(data.get("finished")),
                            "binding": data.get("binding") or {}, "id": data.get("id"),
                            "provenance": from_record(data.get("mode"), passed=bool(passed))})
         return result

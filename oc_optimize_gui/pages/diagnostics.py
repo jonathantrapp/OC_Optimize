@@ -20,6 +20,17 @@ from .base import Page
 
 
 
+def result_ok(key, data):
+    """Pass/fail from a doctor or self-test JSON: self-test writes ``ok``;
+    doctor passes only when the manifest and the NVOC interface both check."""
+    if not isinstance(data, dict):
+        return False
+    if key == "selftest":
+        return data.get("ok") is True
+    native = data.get("native") or {}
+    return native.get("manifest_ok") is True and native.get("interface_ok") is True
+
+
 def _detail_item(text, exc):
     item = QStandardItem(text)
     item.setToolTip(f"{type(exc).__name__}: {exc}")
@@ -196,7 +207,7 @@ class DiagnosticsPage(Page):
             except ValueError:
                 self.result.set(key, "unreadable", theme.current().fault)
                 continue
-            ok = data.get("passed", data.get("native", {}).get("manifest_ok"))
+            ok = result_ok(key, data)
             self.result.set(key, "passed" if ok else "failed", theme.current().ok if ok else theme.current().fault)
         self.result.set("diagnostics", f"Saved {self._exported.name}" if self._exported and self._exported.is_file()
                         else "Not run yet")
@@ -209,7 +220,14 @@ class DiagnosticsPage(Page):
         else:
             self.latch.set("pass", "Emergency stop clear")
         gate = state.gate
-        if gate:
+        if gate and not gate["passed"] and not gate.get("finished", True):
+            running = self.session.runner.running
+            self.gate.set("running" if running else "warn",
+                          "Integration gate running" if running else
+                          "Integration gate interrupted before it finished; run it again")
+            self.safety_sheet.set("binding", None)
+            self.safety_sheet.set("expires", None)
+        elif gate:
             self.gate.set("pass" if gate["passed"] else "fail",
                           f"Integration gate {'passed' if gate['passed'] else 'FAILED'} {gate['created'][:16].replace('T', ' ')}")
             binding = gate.get("binding") or {}

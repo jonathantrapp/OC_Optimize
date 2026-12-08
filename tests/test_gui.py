@@ -38,6 +38,23 @@ def _app():
     theme.apply(app)
     return app
 
+    def test_an_unfinished_gate_is_not_reported_as_failed(self):
+        from oc_optimize.hardware import journal
+        from oc_optimize_gui.services.journal import JournalReader
+
+        with tempfile.TemporaryDirectory() as folder:
+            db = Path(folder) / "j.sqlite3"
+            with journal(db) as connection:
+                for created, passed, record in (
+                        ("2026-12-07T10:00:00+00:00", 0, {"id": "running", "mode": "EMULATED"}),
+                        ("2026-12-06T10:00:00+00:00", 0, {"id": "failed", "finished": "2026-12-06T10:01:00+00:00"}),
+                        ("2026-12-05T10:00:00+00:00", 1, {"id": "passed", "finished": "2026-12-05T10:01:00+00:00"})):
+                    connection.execute("INSERT INTO hardware_gate (gpu, created, passed, record) VALUES (?,?,?,?)",
+                                       ("gpu-x", created, passed, json.dumps(record)))
+                connection.commit()
+            gates = {g["id"]: (g["passed"], g["finished"]) for g in JournalReader(db).gates()}
+        self.assertEqual(gates, {"running": (False, False), "failed": (False, True), "passed": (True, True)})
+
 
 @unittest.skipUnless(HAVE_QT, "PySide6 not installed")
 class ProvenanceAndDeviceTests(unittest.TestCase):
@@ -208,6 +225,39 @@ class SafetyWiringTests(unittest.TestCase):
             enabled = optimize.step_buttons["gate"].isEnabled()
             self.assertEqual(enabled, preset == "rtx3070-fe")
             window.close()
+
+    def test_diagnostics_reads_the_real_doctor_and_self_test_results(self):
+        from oc_optimize_gui.pages.diagnostics import result_ok
+
+        self.assertTrue(result_ok("selftest", {"ok": True, "latched": True}))  # self-test's own JSON
+        self.assertFalse(result_ok("selftest", {"ok": False}))
+        self.assertFalse(result_ok("selftest", {}))
+        self.assertTrue(result_ok("doctor", {"native": {"manifest_ok": True, "interface_ok": True}}))
+        self.assertFalse(result_ok("doctor", {"native": {"manifest_ok": True, "interface_ok": False}}))
+        self.assertFalse(result_ok("doctor", {"native": {"interface_ok": False}}))
+
+    def test_window_size_page_and_optimize_mode_persist_across_sessions(self):
+        from oc_optimize_gui.main_window import MainWindow
+
+        s = self.session("rtx3070-fe")
+        window = MainWindow(s)
+        window.restore_window()
+        window.resize(1111, 777)
+        window.show()
+        window.select_page(5)
+        optimize = window.pages["Optimize"]
+        optimize._set_mode(1)
+        window.close()
+        self.app.processEvents()
+
+        again = MainWindow(self.session("rtx3070-fe"))  # same GUI data folder
+        again.restore_window()
+        self.assertEqual(again.stack.currentIndex(), 5)
+        # Offscreen Qt adjusts restored geometry by a few pixels.
+        self.assertAlmostEqual(again.width(), 1111, delta=24)
+        self.assertAlmostEqual(again.height(), 777, delta=24)
+        self.assertEqual(again.pages["Optimize"].stack.currentIndex(), 1)
+        again.close()
 
     def test_guided_mode_mirrors_the_controller_and_locks_read_only_gpus(self):
         from oc_optimize_gui.pages.optimize import OptimizePage
@@ -426,8 +476,23 @@ class EmulatedJobTests(unittest.TestCase):
         frozen = os.environ.get("OC_OPTIMIZE_FROZEN_HOST")
         base = [frozen, "--jobhost"] if frozen else [sys.executable, "-m", "oc_optimize_gui.jobhost"]
         command = [*base, "--emulated", str(self.dir), "--", "--db", str(self.dir / "emulated.sqlite3"), *argv]
-        return subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, encoding="utf-8", errors="replace", env=self.env, cwd=str(ROOT))
+        process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   text=True, encoding="utf-8", errors="replace", env=self.env, cwd=str(ROOT))
+        self.addCleanup(self._reap, process)
+        return process
+
+    @staticmethod
+    def _reap(process):
+        """Never leave a job host running or its pipes open after a test."""
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=60)
+        for stream in (process.stdin, process.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
 
     def gpu_state(self):
         return json.loads((self.dir / "gpu.json").read_text())
