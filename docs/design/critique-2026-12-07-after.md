@@ -9,7 +9,7 @@ Evidence set:
   dark and light, 1360×820 at 100/150/200 % plus 1100×680 (the minimum window) at 100 %. All renders completed
   with empty stderr.
 - Before/after pairs, all eight pages plus Guided and Advanced Optimize, dark and light:
-  `D:\OC-work\gui-after2\compare` (before = commit 6b988c5, rendered from a `git archive` export).
+  `D:\OC-work\gui-after2\compare` (before = commit f8c5242, called 6b988c5 before the 2026-12-07 history rewrite, so the image labels still say 6b988c5; rendered from a `git archive` export).
 - Tests: 213 GUI + backend tests pass (`python -m unittest discover -s tests`, 783 s).
 
 Score: **33/40 (Good)**, up from 23/40.

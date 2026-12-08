@@ -52,7 +52,7 @@ Suite → build (`D:\OC-Alpha7-build\build.ps1`) → install → VRAM scan with 
 
 ## Update 2026-12-07 night (dev/0.2 GUI pass, no GPU writes, nothing pushed)
 - Branch `dev/0.2`, local commits only. Publishing is frozen until the privacy audit's remediation is approved.
-- GUI (`oc_optimize_gui`), on top of 6b988c5 / 4283359 (10-size ICO):
+- GUI (`oc_optimize_gui`), on top of f8c5242 / bea81d1 (10-size ICO; IDs after the history rewrite):
   - Guided Optimize: step rows with number + text tag + outlined current row; titles say "Test candidate stability" (evidence, not a guarantee). The job console is a collapsible "Run status" column (elapsed, estimated remaining, current backend line); failures open it. Guided and Advanced share one controller, one console and the same `step_buttons` gating.
   - Profiles: ranked standing (unstable/revoked never read as daily), full names, wrapped evidence, detail grouped into Profile file / Hardware (source GPU) / Stability evidence.
   - Benchmarks: GPU / power-limit / session scope; clock metric labelled as clock; legend, row tooltips, axis-from-zero toggle, Save PNG.
