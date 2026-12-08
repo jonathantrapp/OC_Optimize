@@ -228,6 +228,7 @@ class MainWindow(QMainWindow):
         session.runner.started.connect(lambda spec: self._job_changed(spec, None))
         session.runner.finished.connect(lambda spec, code, secs: self._job_changed(spec, code))
         self.telemetry_lost = None
+        self.pending_before_job = set()
 
         self.slow = QTimer(self)
         self.slow.setTimerType(Qt.TimerType.VeryCoarseTimer)
@@ -300,11 +301,9 @@ class MainWindow(QMainWindow):
                                    "Open Diagnostics")
         elif self.telemetry_lost:
             self.banner.show_fault("Telemetry lost.", self.telemetry_lost, "Open Diagnostics", "fail")
-        elif state.pending and not self.session.runner.running:
-            # While a job runs its in-flight trial is pending by design; only
-            # a pending trial left behind once no job runs needs Recover.
+        elif left := self._left_pending(state):
             self.banner.show_fault("Trial left pending.",
-                                   f"{len(state.pending)} trial(s) have no verified rollback. Run Recover before any "
+                                   f"{len(left)} trial(s) have no verified rollback. Run Recover before any "
                                    "other hardware command.", "Open Diagnostics", "warn")
         else:
             self.banner.clear()
@@ -323,8 +322,18 @@ class MainWindow(QMainWindow):
             self._update_banner()
         self.status_sample.setText(f"Sample {time.strftime('%H:%M:%S')} · 2 Hz")
 
+    def _left_pending(self, state):
+        """Pending trials that need Recover. While a job runs, its own
+        in-flight trial is pending by design and is not shown; a trial that
+        was already pending when the job started stays visible."""
+        if not self.session.runner.running:
+            return list(state.pending)
+        return [trial for trial in state.pending if trial in self.pending_before_job]
+
     def _job_changed(self, spec, code):
         if code is None:
+            state = getattr(self, "safety_state", None)
+            self.pending_before_job = set(state.pending) if state else set()
             self.status_job.setText(f"Running: {spec.title}")
         else:
             self.status_job.setText(f"{spec.title}: {'completed' if code == 0 else f'exit {code}'}")

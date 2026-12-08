@@ -40,6 +40,7 @@ from .memtest import MIN_SECONDS as MEMTEST_MIN_SECONDS
 from .model import ScanError
 from .nvoc import utc_now
 from .search import Bracket
+from .vf import outcome_line
 from .workloads import primary_rate
 
 
@@ -135,6 +136,7 @@ def characterize_memory(session, config, campaign, calibration, completed=None, 
             completed[key] = session.trial(memory_spec(
                 offset, workloads, seconds, campaign, phase, expected_clock(stock, offset, ratio),
                 lock if phase in ("vram-bandwidth", "vram-screen") else None))
+            progress(outcome_line(completed[key]))
         return completed[key]
 
     def bandwidth(record):

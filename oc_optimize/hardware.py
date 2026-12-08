@@ -15,9 +15,11 @@ Every experimental write follows the same sequence:
    before any further experiment. Unverifiable recovery stops everything.
 """
 
+import contextlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -82,6 +84,9 @@ EXPECTED_SUBSYSTEM = RTX_3070_FE.subsystem_id
 EXPECTED_DRIVER = "617.42"
 # A workload that has not exited this long after its duration is hung.
 WORKLOAD_GRACE_S = 45
+# The stock re-check after a failed candidate is diagnostic and runs at stock:
+# a hung stressor should not cost a second full grace period there.
+STOCK_RECHECK_GRACE_S = 15
 
 # Operating-point tolerances. Ampere V/F bins are 15 MHz apart; the voltage
 # readback is reported on a 6.25/12.5 mV grid.
@@ -493,9 +498,19 @@ def operating_point(samples, expect, configured=None, limit_w=None):
 def journal(path):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with exclusive_writer(path), connect(path) as db:
-        with db:
-            db.executescript(TABLES)
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(exclusive_writer(path))
+        try:
+            # Only opening and preparing the journal is covered here; database
+            # errors raised later by the command keep their own message.
+            db = stack.enter_context(connect(path))
+            with db:
+                db.executescript(TABLES)
+        except sqlite3.DatabaseError as exc:
+            raise ScanError(
+                f"The journal {path} cannot be read ({exc}). It was left unchanged and nothing was written to "
+                "the GPU. Keep the file for diagnosis (move it aside rather than deleting it), then run the command "
+                "again with a new --db; if a trial may have been interrupted, run hardware-recover first.") from exc
         yield db
 
 
@@ -870,8 +885,9 @@ class HardwareSession:
         if spec.experimental:
             self.verify_applied(spec, curve_core_mhz=record["readback"]["curve_core_mhz"])
 
-    def run_workload(self, record, workload, spec, cursor, persist=True, seconds=None):
+    def run_workload(self, record, workload, spec, cursor, persist=True, seconds=None, grace=None):
         seconds = seconds or spec.seconds
+        grace = WORKLOAD_GRACE_S if grace is None else grace
         samples = []
         with tempfile.TemporaryDirectory(prefix="oc-optimize-") as folder:
             temp = Path(folder)
@@ -887,7 +903,7 @@ class HardwareSession:
                 record.setdefault("memtest_sha256", digest)
             else:
                 command = [*self.stressor, *workload.command(self.driver.gpu, seconds, verdict_path)]
-            deadline = time.monotonic() + seconds + WORKLOAD_GRACE_S
+            deadline = time.monotonic() + seconds + grace
             started = time.monotonic()
             stopping = False
             with (temp / "stdout.log").open("wb") as log, (temp / "stderr.log").open("wb") as err:
@@ -1055,7 +1071,8 @@ class HardwareSession:
         holder = {"id": "baseline", "samples": [], "operating": {}, "uuid": self.driver.gpu}
         cursor = self.events.cursor()
         try:
-            return self.run_workload(holder, WORKLOADS[name], spec, cursor, persist=False)
+            return self.run_workload(holder, WORKLOADS[name], spec, cursor, persist=False,
+                                     grace=min(WORKLOAD_GRACE_S, STOCK_RECHECK_GRACE_S))
         except (CandidateFailure, Inconclusive, LimitStop) as exc:
             raise ControlFailure(f"Stock baseline failed after a candidate failure: {exc}") from exc
 

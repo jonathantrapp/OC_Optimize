@@ -36,6 +36,11 @@ copies the bundle to `%LOCALAPPDATA%\Programs\OC_Optimize` and adds an
 **OC Optimize** Start Menu shortcut. It needs no administrator rights, adds
 nothing to startup and touches no GPU setting.
 
+Installing and read-only use need no administrator rights. Supervised hardware
+writes do: NVAPI refuses clock writes from a process that is not elevated, so
+OC Optimize refuses those commands before any workload unless the terminal or GUI
+was started with **Run as administrator** (see [troubleshooting](troubleshooting.md)).
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Archive .\oc-optimize-windows-x64.zip -Sha256 <hash>
 # or straight from a GitHub release:
