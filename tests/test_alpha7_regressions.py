@@ -578,7 +578,12 @@ class MemtestVulkanTests(unittest.TestCase):
                                   stressor_prefix=PREFIX, sleep=lambda _s: None, progress=lambda *_a: None,
                                   memtest_program=(PREFIX, MEMTEST, memtest.sha256(MEMTEST)))
         session.cooldown_s = 0
-        session.time_scale = .01
+        # The P0 verification needs >= 80 % contiguous P0 among post-warm-up
+        # samples. At .01 a 40 s trial lasted 0.4 s: ~4 samples under CPU load,
+        # so the one taken before the emulated memtest reached P0 failed it
+        # (deterministically when the machine was busy). .05 gives ~2 s and a
+        # realistic sample count; the backend check itself is unchanged.
+        session.time_scale = .05
         session.establish(reference_workloads=("vram", "memtest"), seconds=10)
         stock = session.baseline.reference["memtest"]["bandwidth_gbps"]
         record = session.trial(TrialSpec("t", "memory", ("memtest",), 40, memory_mhz=140,
