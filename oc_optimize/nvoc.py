@@ -17,6 +17,7 @@ from pathlib import Path
 
 from .arbiter import GpuArbiter
 from .model import ScanError, finite_number
+from .privilege import explain_nvoc_failure
 from .safety import ControlFailure, Envelope, telemetry_fault
 
 UPSTREAM = "4c05f97576511f59c519953c9205bf9959ffb96b"

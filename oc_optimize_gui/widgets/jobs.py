@@ -8,6 +8,8 @@ from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QPlainTextEdit,
                                QProgressBar, QVBoxLayout, QWidget)
 
+from oc_optimize import privilege
+
 from .. import theme
 from ..provenance import Provenance
 from .common import Badge, StatusChip, button, label
@@ -284,6 +286,11 @@ def confirm_and_run(parent, session, spec):
         QMessageBox.warning(parent, "Writes are disabled", session.write_block_reason())
         return False
     if spec.writes or spec.command == "hardware-recover":
+        if not session.simulated and not privilege.is_elevated():
+            # Checked before anything starts: NVAPI refuses writes (and the
+            # watchdog's restore) from a standard process. Never self-elevate.
+            QMessageBox.warning(parent, "Administrator rights required", privilege.ADMIN_REQUIRED)
+            return False
         spec.supervise()
     dialog = ConfirmJob(spec, session, parent)
     if dialog.exec() != QDialog.DialogCode.Accepted:

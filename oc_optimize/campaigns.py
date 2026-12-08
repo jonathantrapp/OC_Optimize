@@ -15,6 +15,7 @@ from .hwwatchdog import HardwareWatchdog
 from .model import ScanError
 from .native import resolve_tools
 from .nvoc import NATIVE_MAX_LOCK_MV, Authorization, Nvoc, require_windows, utc_file, utc_now
+from .privilege import require_write_privilege
 from .profiles import (
     candidate_profiles,
     check_margin,
@@ -102,6 +103,9 @@ def supervised_session(args, authorization, *, gate_required=True, references=("
         require_windows()
     if not stock_only and not args.supervised:
         raise ValueError("Confirm physical supervision with --supervised")
+    # Before any workload: a physical write session without administrator
+    # rights cannot write, and its watchdog could not restore stock.
+    require_write_privilege(args, writes=not stock_only)
     nvoc_path, stressor_path = resolve_tools(args.nvoc, args.stressor)
     if stressor_path is None:
         raise ScanError("The CUDA stressor was not found")
@@ -328,6 +332,7 @@ def recover_command(args):
     _platform(args)
     if not args.supervised:
         raise ValueError("Confirm physical supervision with --supervised")
+    require_write_privilege(args)  # recovery writes stock values
     nvoc_path, _ = resolve_tools(args.nvoc, args.stressor or args.nvoc)
     # Recovery may only write zeros; the authorization stays read-only.
     driver = Nvoc(nvoc_path, args.gpu, supervised=True, prefix=getattr(args, "_prefix", ()))
