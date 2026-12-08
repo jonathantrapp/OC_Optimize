@@ -59,8 +59,11 @@ not by the zip hash.
    (`OC_OPTIMIZE_FROZEN_HOST=<bundle>\oc-optimize\oc-optimize-host.exe python -m unittest tests.test_gui.EmulatedJobTests`).
 4. `python tools/privacy_check.py --archive dist/oc-optimize-windows-x64.zip`
    and `gitleaks dir <unpacked bundle> --config .gitleaks.toml --redact`.
-5. Release notes in `docs/RELEASE_NOTES_<version>.md`, README status line.
-6. Tag `v<version>` and push the tag; CI publishes. Publishing needs the
+5. Write `VERIFICATION.md` next to the zip: release commit, zip SHA-256, and
+   the result of each check above with its log. Results describe that zip
+   only; any rebuild needs a new record.
+6. Release notes in `docs/RELEASE_NOTES_<version>.md`, README status line.
+7. Tag `v<version>` and push the tag; CI publishes. Publishing needs the
    maintainer's explicit go-ahead.
 
 ## Checksums

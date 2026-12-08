@@ -125,13 +125,20 @@ indicative.
 | Bundle | 93 files, 175 MB unpacked (app 67 MB, native tools 108 MB) |
 
 ## Verification
-- `python -m unittest discover -s tests`: 254 tests, OK, none skipped, 891 s (Windows 11,
-  Python 3.12, offscreen Qt). Later commits before the release candidate
-  changed only documentation and `tools/privacy_check.py`, whose 14 tests
-  were re-run (OK).
-- Frozen bundle from an isolated folder with no Python on PATH: `doctor`
-  (manifest and interface verified), `self-test`, `simulate`,
-  `hardware-report`, `estimate`, every GUI page rendered, emulated gate,
-  stop, GUI-lost, thermal stop and diagnostic export through the frozen job
-  host.
-- Release assets: `oc-optimize-windows-x64.zip`, source zip, `SHA256SUMS`.
+Results for a specific build are recorded in `VERIFICATION.md`, published next
+to the zip and `SHA256SUMS`, and tied to the commit and the zip's SHA-256. A
+build with no `VERIFICATION.md`, or one whose hash differs, is unverified. The
+checks for every candidate:
+
+- `python -m unittest discover -s tests` on the release commit.
+- The zip unpacked to a folder with no Python on PATH: `doctor` (manifest and
+  interface), `self-test`, `simulate`, `estimate`, every GUI page rendered.
+- The frozen job host driven like the GUI drives it: emulated gate, stop,
+  closed GUI (stdin end), thermal limit, kill, interrupted gate cannot
+  authorize, diagnostic export.
+- `tools/privacy_check.py --archive` (reads the PyInstaller archives) and
+  Gitleaks on the unpacked zip.
+- Install and uninstall into a scratch folder with `scripts/install.ps1` and
+  `scripts/uninstall.ps1`.
+
+No check involves a physical GPU.
