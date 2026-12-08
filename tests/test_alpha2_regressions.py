@@ -746,8 +746,8 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("packaging/bundle-files.txt", workflow)
         self.assertIn("self-test", workflow)
 
-    def test_version_is_alpha_6(self):
-        self.assertEqual(oc_optimize.__version__, "0.1.0-alpha.7")
+    def test_version_is_current(self):
+        self.assertEqual(oc_optimize.__version__, "0.2.0-alpha.1")
 
 
 if __name__ == "__main__":

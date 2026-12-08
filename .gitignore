@@ -8,6 +8,7 @@ __pycache__/
 /build/
 /oc-optimize.spec
 *.spec
+!packaging/oc-optimize.spec
 /.venv/
 
 # Local data: journals, databases, dumps, logs and exports never belong in the repo

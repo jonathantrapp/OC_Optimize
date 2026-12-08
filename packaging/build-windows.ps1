@@ -1,0 +1,86 @@
+<#
+.SYNOPSIS
+  Builds the portable Windows x64 distribution of OC Optimize.
+
+.DESCRIPTION
+  Freezes the desktop app, its job host and the command line with
+  packaging/oc-optimize.spec, adds the native NVOC bundle, documentation and
+  license notices, then writes a zip and SHA256SUMS.
+
+    bundle/
+      OC Optimize.cmd            starts the desktop app
+      oc-optimize.cmd            command line (sets OC_OPTIMIZE_NATIVE)
+      oc-optimize/               OC Optimize.exe, oc-optimize-host.exe, oc-optimize.exe, _internal/
+      native/                    nvoc-cli.exe, cli-stressor-cuda-rs.exe, NVRTC, manifest.json, licenses
+      licenses/                  third-party notices and license texts
+      docs/, scripts/, LICENSE, NOTICE, README.md, START_HERE.md
+
+  Run from a clean checkout (git archive or git clone of the release commit)
+  with Python 3.12 and packaging/requirements-build.txt installed.
+
+.PARAMETER Native
+  Folder with the native bundle (scripts/build-native.ps1 -Out ...), or a
+  previous release zip whose native/ folder is reused (the NVOC interface is
+  verified by the bundle's own doctor smoke test).
+
+.PARAMETER Out
+  Output folder; it receives bundle/, oc-optimize-windows-x64.zip and SHA256SUMS.
+#>
+param(
+    [Parameter(Mandatory)] [string] $Native,
+    [string] $Out = 'dist',
+    [string] $Work = (Join-Path ([IO.Path]::GetTempPath()) 'oc-optimize-pyinstaller')
+)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$Out = [IO.Path]::GetFullPath($Out, (Get-Location).Path)
+$bundle = Join-Path $Out 'bundle'
+if (Test-Path $bundle) { Remove-Item -Recurse -Force $bundle }
+New-Item -ItemType Directory -Force $bundle | Out-Null
+
+# Reproducibility: fixed hash seed; timestamps in the zip come from the files.
+$env:PYTHONHASHSEED = '0'
+$env:SOURCE_DATE_EPOCH = (git -C $root log -1 --format=%ct 2>$null)
+
+Push-Location $root
+try {
+    python -m PyInstaller --noconfirm --clean --distpath $bundle --workpath $Work packaging/oc-optimize.spec
+    if ($LASTEXITCODE) { throw 'PyInstaller failed' }
+} finally { Pop-Location }
+
+# Native NVOC tools
+$nativeOut = Join-Path $bundle 'native'
+if ((Get-Item $Native).PSIsContainer) {
+    Copy-Item -Recurse $Native $nativeOut
+} else {
+    $tmp = Join-Path $Work 'native-zip'
+    if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+    Expand-Archive $Native $tmp
+    Copy-Item -Recurse (Join-Path $tmp 'native') $nativeOut
+}
+foreach ($f in 'nvoc-cli.exe', 'cli-stressor-cuda-rs.exe', 'manifest.json') {
+    if (-not (Test-Path (Join-Path $nativeOut $f))) { throw "Native bundle is missing $f" }
+}
+
+# Launchers, documentation, licenses
+Copy-Item (Join-Path $root 'packaging/oc-optimize.cmd') $bundle
+Copy-Item (Join-Path $root 'packaging/OC Optimize.cmd') $bundle
+Get-Content (Join-Path $root 'packaging/bundle-files.txt') | Where-Object { $_.Trim() -and -not $_.StartsWith('#') } | ForEach-Object {
+    $target = Join-Path $bundle $_.Trim()
+    New-Item -ItemType Directory -Force (Split-Path $target) | Out-Null
+    Copy-Item (Join-Path $root $_.Trim()) $target
+}
+Copy-Item -Recurse (Join-Path $root 'packaging/licenses') (Join-Path $bundle 'licenses')
+
+# Archive and checksums
+$zip = Join-Path $Out 'oc-optimize-windows-x64.zip'
+if (Test-Path $zip) { Remove-Item $zip }
+Compress-Archive -Path (Join-Path $bundle '*') -DestinationPath $zip
+$sums = Get-ChildItem $zip | ForEach-Object {
+    "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
+}
+$sums | Set-Content -Encoding ascii (Join-Path $Out 'SHA256SUMS')
+$sums
+Get-ChildItem -Recurse -File $bundle | Measure-Object Length -Sum | ForEach-Object {
+    'bundle: {0} files, {1:N1} MB' -f $_.Count, ($_.Sum / 1MB)
+}
