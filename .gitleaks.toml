@@ -1,0 +1,30 @@
+# Gitleaks configuration: the default rules plus narrow allowlists for reviewed false positives.
+# Each allowlist needs BOTH the path and the exact line shape to match, so a real secret
+# added to the same file is still reported.
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Validated-target profile key (a model slug, not a credential)"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^oc_optimize/devices\.py$''']
+regexTarget = "line"
+regexes = ['''^\s*key="rtx3070-fe-ga104-samsung",\s*$''']
+
+[[allowlists]]
+description = "Public upstream git commit pins in the native build scripts"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^scripts/build-native\.(ps1|sh)$''']
+regexTarget = "line"
+regexes = ['''(?:^|[\s$])(Commit|NvapiGitlink|COMMIT|NVAPI_GITLINK)\s*=\s*'?[0-9a-f]{40}'?''']
+
+[[allowlists]]
+description = "The same upstream commit pins, recorded in the release bundle's native/manifest.json"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''(^|[\/])native[\/]manifest\.json$''']
+regexTarget = "line"
+regexes = ['''"(upstream_commit|nvapi_gitlink|commit)"\s*:\s*"[0-9a-f]{40}"''']

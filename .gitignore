@@ -1,10 +1,58 @@
 __pycache__/
 *.py[cod]
 .venv/
-*.sqlite3*
 *.lockfile
 /out/
 /local/
 /dist/
+/build/
 /oc-optimize.spec
+*.spec
 /.venv/
+
+# Local data: journals, databases, dumps, logs and exports never belong in the repo
+*.sqlite3*
+*.sqlite
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.dmp
+*.mdmp
+*.hdmp
+*.log
+*.jsonl
+*.har
+/work/
+benchmarks.csv
+hold_workloads.json
+
+# Screenshots and renders (the app's own icons stay tracked)
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.bmp
+!oc_optimize_gui/data/icons/*.png
+
+# Archives and binaries (release bundles are built by CI)
+*.zip
+*.7z
+*.exe
+*.dll
+
+# Secrets and credentials
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+*.kdbx
+id_rsa*
+id_ed25519*
+
+# Tool and agent state
+.claude/settings.local.json
+.impeccable/
+design-system/

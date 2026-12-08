@@ -1,0 +1,36 @@
+name: Privacy and secrets
+
+# Runs on every branch and tag push and every pull request. Lightweight: no builds.
+# Secrets (Gitleaks) and personal data (tools/privacy_check.py) across all fetched refs:
+# commit identities must be no-reply addresses; no home-folder paths, real GPU UUIDs,
+# MAC addresses, SIDs, personal or school emails, local data files or image metadata.
+# The release job in ci.yml additionally gates the built bundle and source zip.
+
+on:
+  push:
+    branches: ['**']
+    tags: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Install Gitleaks (pinned version, SHA-256 verified)
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tgz" \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
+      - name: Secret scan (all refs, redacted)
+        run: '"$RUNNER_TEMP/gitleaks" git . --config .gitleaks.toml --redact --no-banner --log-opts=--all'
+      - name: Privacy check (all refs)
+        run: python3 tools/privacy_check.py --range=--all
+      - name: Privacy check unit tests
+        run: python3 -m unittest tests.test_privacy_check -v

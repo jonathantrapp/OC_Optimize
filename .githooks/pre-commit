@@ -1,0 +1,26 @@
+#!/bin/sh
+# Secret and privacy checks on staged changes. Enable once per clone:
+#   git config core.hooksPath .githooks
+# Bypassing (git commit --no-verify) is possible, but CI runs the same checks on every push.
+set -u
+root=$(git rev-parse --show-toplevel) || exit 1
+status=0
+
+if command -v gitleaks >/dev/null 2>&1; then
+    gitleaks git "$root" --staged --redact --no-banner --config "$root/.gitleaks.toml" || status=1
+else
+    echo "pre-commit: gitleaks not found on PATH; secret scan skipped (CI still runs it)." >&2
+    echo "            Install: winget install Gitleaks.Gitleaks" >&2
+fi
+
+python=""
+for candidate in "$root/.venv/Scripts/python.exe" "$root/.venv/bin/python" python3 python py; do
+    if command -v "$candidate" >/dev/null 2>&1 || [ -x "$candidate" ]; then python=$candidate; break; fi
+done
+if [ -n "$python" ]; then
+    "$python" "$root/tools/privacy_check.py" --staged || status=1
+else
+    echo "pre-commit: Python not found; privacy check skipped (CI still runs it)." >&2
+fi
+
+exit $status
