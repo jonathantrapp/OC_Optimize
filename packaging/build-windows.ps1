@@ -84,7 +84,8 @@ Compress-Archive -Path (Join-Path $bundle '*') -DestinationPath $zip
 $sums = Get-ChildItem $zip | ForEach-Object {
     "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)"
 }
-$sums | Set-Content -Encoding ascii (Join-Path $Out 'SHA256SUMS')
+# sha256sum format with LF endings: `sha256sum -c` reads a CR as part of the file name.
+[IO.File]::WriteAllText((Join-Path $Out 'SHA256SUMS'), (($sums -join "`n") + "`n"), [Text.Encoding]::ASCII)
 $sums
 Get-ChildItem -Recurse -File $bundle | Measure-Object Length -Sum | ForEach-Object {
     'bundle: {0} files, {1:N1} MB' -f $_.Count, ($_.Sum / 1MB)

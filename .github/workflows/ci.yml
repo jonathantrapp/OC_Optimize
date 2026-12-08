@@ -144,7 +144,7 @@ jobs:
           src="oc-optimize-$GITHUB_REF_NAME-source.zip"
           git -C source archive --format=zip --prefix="oc-optimize-$GITHUB_REF_NAME/" -o "../$src" HEAD
           python3 source/tools/privacy_check.py --archive "$src"
-          # The Windows job writes SHA256SUMS without a final newline.
+          # Older Windows builds wrote CRLF without a final newline; current ones end with LF.
           [ -n "$(tail -c1 SHA256SUMS)" ] && echo >> SHA256SUMS
           sha256sum "$src" >> SHA256SUMS
           sha256sum -c SHA256SUMS
