@@ -235,7 +235,12 @@ def scan_zip(data: bytes | str, label: str, depth: int = 0) -> list[Finding]:
     return found
 
 
+SCANNED = {"pyinstaller_entries": 0, "pyz_modules": 0}
+
+
 def scan_pyinstaller(content: bytes, where: str) -> list[Finding]:
+    """Scan every entry of a PyInstaller executable, including each PYZ module.
+    Anything that cannot be read is reported as ``unscanned``, never passed."""
     try:
         from PyInstaller.archive.readers import CArchiveReader, ZlibArchiveReader
     except ImportError:
@@ -244,25 +249,45 @@ def scan_pyinstaller(content: bytes, where: str) -> list[Finding]:
     with tempfile.TemporaryDirectory() as tmp:
         exe = Path(tmp, "app.exe")
         exe.write_bytes(content)
-        carchive = CArchiveReader(str(exe))
+        try:
+            carchive = CArchiveReader(str(exe))
+        except Exception as exc:  # noqa: BLE001 - any failure is a finding
+            return [Finding("unscanned", f"{where} (archive unreadable: {type(exc).__name__})")]
         for name in carchive.toc:
-            entry = carchive.extract(name)
-            if not entry:
+            try:
+                entry = carchive.extract(name)
+            except Exception as exc:  # noqa: BLE001
+                found.append(Finding("unscanned", f"{where}!{name} ({type(exc).__name__})"))
                 continue
+            if entry is None:
+                found.append(Finding("unscanned", f"{where}!{name} (no data)"))
+                continue
+            SCANNED["pyinstaller_entries"] += 1
             found += scan_blob(entry, f"{where}!{name}")
             if name.startswith("PYZ"):
                 pyz = Path(tmp, "app.pyz")
                 pyz.write_bytes(entry)
-                reader = ZlibArchiveReader(str(pyz))
+                try:
+                    reader = ZlibArchiveReader(str(pyz))
+                except Exception as exc:  # noqa: BLE001
+                    found.append(Finding("unscanned", f"{where}!{name} (PYZ unreadable: {type(exc).__name__})"))
+                    continue
                 for module in reader.toc:
                     try:
-                        code = reader.extract(module, raw=True)
-                    except TypeError:
-                        code = reader.extract(module)
+                        try:
+                            code = reader.extract(module, raw=True)
+                        except TypeError:
+                            code = reader.extract(module)
+                    except Exception as exc:  # noqa: BLE001
+                        found.append(Finding("unscanned", f"{where}!PYZ:{module} ({type(exc).__name__})"))
+                        continue
                     if isinstance(code, tuple):
                         code = code[1]
-                    if isinstance(code, bytes):
-                        found += scan_blob(code, f"{where}!PYZ:{module}.pyc")
+                    if not isinstance(code, bytes):
+                        found.append(Finding("unscanned", f"{where}!PYZ:{module} (not bytes)"))
+                        continue
+                    SCANNED["pyz_modules"] += 1
+                    found += scan_blob(code, f"{where}!PYZ:{module}.pyc")
     return found
 
 
@@ -299,6 +324,9 @@ def main(argv=None) -> int:
         findings = scan_range(args.range)
     else:
         findings = [f for path in args.archive for f in scan_zip(path, os.path.basename(path))]
+        if SCANNED["pyinstaller_entries"]:
+            print(f"privacy_check: read {SCANNED['pyinstaller_entries']} PyInstaller archive entries and "
+                  f"{SCANNED['pyz_modules']} PYZ modules")
     findings = filter_allowed(findings)
     for f in findings:
         print(f.masked())

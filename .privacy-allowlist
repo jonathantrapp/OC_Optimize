@@ -18,3 +18,6 @@ sha256:4cdcb69fc86ea5f5
 
 # The checker's own tests contain deliberate fake personal data (any path prefix, e.g. inside source zips).
 path:*tests/test_privacy_check.py
+
+# Qt build-machine path compiled into the upstream PySide6 Qt DLLs (Qt CI account, not a user of this project).
+sha256:66c8b9c55e360826

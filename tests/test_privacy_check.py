@@ -88,6 +88,16 @@ class BlobTests(unittest.TestCase):
         self.assertEqual([f.where for f in found], ["release.zip!bundle/inner.zip!notes.md"])
 
 
+    def test_unreadable_pyinstaller_archive_is_reported_not_passed(self):
+        # The PyInstaller cookie with garbage after it: the archive cannot be read.
+        fake = b"MZ" + bytes(64) + b"MEI" + bytes([12, 11, 10, 11, 14]) + b"garbage" * 4
+        outer = io.BytesIO()
+        with zipfile.ZipFile(outer, "w") as z:
+            z.writestr("oc-optimize/app.exe", fake)
+        found = pc.scan_zip(outer.getvalue(), "release.zip")
+        self.assertIn("unscanned", kinds(found))
+
+
 class AllowlistTests(unittest.TestCase):
     def test_digest_and_path_allowlist(self):
         findings = pc.scan_text("a jane.doe@gmail.com", "docs/credits.md")
