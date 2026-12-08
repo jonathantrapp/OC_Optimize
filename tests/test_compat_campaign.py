@@ -20,6 +20,7 @@ from oc_optimize import campaigns, hardware
 from oc_optimize.arbiter import GpuArbiter
 from oc_optimize.devices import READ_ONLY, VALIDATED, classify
 from oc_optimize.hardware import HardwareSession, TrialSpec, journal
+from oc_optimize.hwwatchdog import HardwareWatchdog
 from oc_optimize.model import ScanError
 from oc_optimize.nvoc import Nvoc
 from oc_optimize.safety import ControlFailure, Envelope
@@ -145,6 +146,23 @@ class FaultCampaignTests(EmulatorCase):
             with self.assertRaisesRegex(ScanError, "Another OC Optimize process controls this GPU"):
                 campaigns.integration_test(self.emu.args(out=self.emu.path / "gate.json"))
         self.assertEqual(self.writes(), [])
+
+    def test_a_latch_set_during_a_command_fails_the_command(self):
+        # Found 2026-12-08 with the frozen host: a thermal trip by the watchdog
+        # during a V/F campaign's last trial latched the e-stop, every trial
+        # was journaled, stock was verified, and the job still exited 0 with
+        # no message. A latched command must not report success.
+        real = HardwareWatchdog.close
+
+        def tripped_in_the_last_trial(dog):
+            GpuArbiter(GPU).latch("limit: Core reached the 78 °C stop threshold", None, source="watchdog")
+            return real(dog)
+
+        with patch.object(HardwareWatchdog, "close", tripped_in_the_last_trial), \
+                self.assertRaisesRegex(ScanError, "(?s)latched during this command.*78 °C.*hardware-recover"):
+            campaigns.stock_test(self.emu.args(workloads=["cuda"], seconds=10))
+        self.assert_stock()
+        self.assertTrue(list((self.emu.path / "locks").glob("*.estop")))  # the latch stays for hardware-recover
 
     def test_repeated_stops_in_one_journal_each_leave_stock_and_a_later_trial_passes(self):
         session = self.session()

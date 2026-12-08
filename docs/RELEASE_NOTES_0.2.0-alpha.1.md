@@ -72,6 +72,12 @@ The final rollback of every supervised command follows the same rule.
 `tests/test_stop_points.py` stops the backend at each lifecycle point.
 
 ### Other
+- A supervised command whose last trial tripped the hardware watchdog (for
+  example the 78 °C thermal stop) journaled every trial, verified stock and
+  then **exited successfully with the emergency stop latched** and no
+  message; the GUI's status bar showed the latch, the command line did not.
+  The command now fails with "Emergency stop latched during this command".
+  Found with the frozen job host and an injected thermal fault.
 - `scripts\uninstall.ps1`: removes exactly what `install.ps1` recorded
   (files, shortcut, PATH entry) and keeps `local\` unless `-RemoveData`;
   refuses a folder without an install record or a running installation.

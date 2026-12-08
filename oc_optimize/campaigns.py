@@ -143,11 +143,17 @@ def supervised_session(args, authorization, *, gate_required=True, references=("
                     problem = None
                 else:
                     problem = final_rollback(db, driver, envelope)
+                import sys
                 if problem:
-                    import sys
                     original = sys.exc_info()[1]
                     raise ControlFailure(f"{problem}. Earlier failure: {original}. "
                                          "Emergency stop latched: run hardware-recover.") from original
+                # A watchdog trip during the last trial latches the emergency
+                # stop with no later write or guard to notice it. Stock is
+                # verified above, but the command did not succeed.
+                if sys.exc_info()[1] is None and (latch := driver.arbiter.latched()):
+                    raise EmergencyStop(f"Emergency stop latched during this command ({latch.get('reason')}). "
+                                        "Stock was verified; run hardware-recover before the next command.")
 
 
 def stock_test(args):
