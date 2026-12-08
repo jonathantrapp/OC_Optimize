@@ -560,6 +560,55 @@ class EmulatedJobTests(unittest.TestCase):
         self.assertEqual((state["offsets"], state["points"], state["lock"]), ({"core": 0, "memory": 0}, {}, None))
         self.assertFalse((self.dir / "emulated.sqlite3").exists())  # nothing journaled: no session
 
+    def run_job(self, *argv, timeout=600):
+        job = self.host(*argv)
+        out = job.stdout.read()  # stdin stays open: closing it means the GUI went away
+        job.wait(timeout=timeout)
+        return job.returncode, out
+
+    def writes(self):
+        return len(self.gpu_state().get("writes", []))
+
+    def test_an_interrupted_gate_cannot_authorize_a_later_campaign(self):
+        from oc_optimize.emulator.support import GPU
+
+        scan = ("hardware-vf-scan", "--gpu", GPU, "--supervised", "--voltage-points", "3", "--offset-min-mhz",
+                "-30", "--offset-max-mhz", "60", "--screen-seconds", "20", "--out", str(self.dir / "vf.json"))
+        code, out = self.run_job("hardware-integration-test", "--gpu", GPU, "--supervised",
+                                 "--out", str(self.dir / "g1.json"))
+        self.assertEqual(code, 0, out[-1500:])
+
+        for how in ("stop", "kill"):
+            gate = self.host("hardware-integration-test", "--gpu", GPU, "--supervised",
+                             "--out", str(self.dir / "g2.json"))
+            for line in gate.stdout:  # interrupt once the gate is writing
+                if "[gate] V/F point offset round trip" in line:
+                    break
+            if how == "stop":
+                gate.stdin.write("stop\n")
+                gate.stdin.flush()
+                gate.stdout.read()
+                gate.wait(timeout=300)
+                self.assertEqual(gate.returncode, 130)
+            else:
+                gate.kill()  # no finally blocks run; the watchdog process rolls back
+                gate.wait(timeout=60)
+                deadline = time.monotonic() + 120
+                while time.monotonic() < deadline and (self.gpu_state()["offsets"]["core"] or self.gpu_state()["points"]):
+                    time.sleep(.5)
+                # Clear a latch or pending trial if the kill left one, so the
+                # gate alone decides below.
+                code, out = self.run_job("hardware-recover", "--gpu", GPU, "--supervised")
+                self.assertTrue(code == 0 or "No pending hardware trial or emergency stop" in out, out[-1500:])
+
+            before = self.writes()
+            code, out = self.run_job(*scan)
+            self.assertNotEqual(code, 0, f"{how}: an interrupted gate authorized a campaign")
+            self.assertIn("integration test", out)
+            self.assertIn("failed", out.split("integration test", 1)[1][:200])
+            self.assertEqual(self.writes(), before, f"{how}: the refused campaign wrote to the GPU")
+            self.assert_stock()
+
     def wait_for_screening(self, scan):
         deadline = time.monotonic() + 300
         seen = []
