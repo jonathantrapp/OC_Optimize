@@ -3,7 +3,7 @@ state glyphs and the fault banner."""
 
 from PySide6.QtCore import QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy, QVBoxLayout,
+from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout,
                                QWidget)
 
 from .. import theme
@@ -53,6 +53,9 @@ class Panel(QFrame):
     def add(self, widget, stretch=0):
         self.body_layout.addWidget(widget, stretch)
         return widget
+
+    def set_title(self, text):
+        self.title.setText(text)
 
     def add_action(self, widget):
         self.title_row.addWidget(widget)
@@ -111,7 +114,7 @@ class ElideLabel(QLabel):
 class Sheet(QWidget):
     """GPU-Z style label/value sheet with units. ``set(key, value)``."""
 
-    def __init__(self, rows, parent=None, label_width=None):
+    def __init__(self, rows, parent=None, label_width=None, wrap=()):
         super().__init__(parent)
         grid = QGridLayout(self)
         grid.setContentsMargins(0, 0, 0, 0)
@@ -120,6 +123,11 @@ class Sheet(QWidget):
         self.values = {}
         for r, row in enumerate(rows):
             key, text, unit = (row + (None,))[:3] if len(row) == 2 else row
+            if key.startswith("#"):  # group heading inside one sheet
+                head = label(text, "caption", "SheetHeading")
+                head.setContentsMargins(0, theme.SM if r else 0, 0, theme.XXS)
+                grid.addWidget(head, r, 0, 1, 4)
+                continue
             name = label(text, obj="Dim")
             name.setFixedHeight(theme.ROW_H)
             if label_width:
@@ -127,6 +135,13 @@ class Sheet(QWidget):
             numeric = bool(unit)
             if numeric:
                 value = label("—", "value", "Value", align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            elif key in wrap:  # sentences that must be read whole wrap instead of eliding
+                value = label("—", obj="Value")
+                value.setWordWrap(True)
+                value.setMinimumHeight(theme.ROW_H)
+                value.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                name.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+                name.setContentsMargins(0, 3, 0, 0)
             else:
                 value = ElideLabel("—")
                 value.setObjectName("Value")
@@ -379,3 +394,112 @@ class FaultBanner(QWidget):
 
     def clear(self):
         self.hide()
+
+
+class FitScrollArea(QScrollArea):
+    """Vertical-only scroll area whose content always fits the viewport
+    width, so wrapped text, buttons and the scrollbar never overlap. (A plain
+    resizable QScrollArea can leave word-wrapped content wider than the
+    viewport once the scrollbar appears.)"""
+
+    def __init__(self, widget=None, parent=None):
+        super().__init__(parent)
+        self.setWidgetResizable(True)
+        self.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.verticalScrollBar().rangeChanged.connect(lambda *_: self._fit())
+        if widget is not None:
+            self.setWidget(widget)
+
+    def _fit(self):
+        w = self.widget()
+        if w is not None:
+            w.setMaximumWidth(max(1, self.viewport().width()))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit()
+
+
+def chart_image(widget, footer):
+    """The widget as an image with a one-line footer (what it shows and
+    where the data came from), so an exported chart keeps its provenance."""
+    from PySide6.QtGui import QImage
+
+    shot = widget.grab().toImage()
+    dpr = shot.devicePixelRatio() or 1.0
+    band = int(22 * dpr)
+    image = QImage(shot.width(), shot.height() + band, QImage.Format.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(dpr)
+    p = theme.current()
+    image.fill(QColor(p.surface))
+    painter = QPainter(image)
+    painter.drawImage(0, 0, shot)
+    painter.setPen(QColor(p.text_dim))
+    painter.setFont(theme.font("caption"))
+    height = shot.height() / dpr
+    painter.drawText(QRectF(8, height, shot.width() / dpr - 16, 22), Qt.AlignmentFlag.AlignVCenter, footer)
+    painter.end()
+    return image
+
+
+def chart_actions(panel, chart, name, footer, fit_text="Fit to data", fit=None):
+    """Title-strip actions for a chart panel: an axis toggle and Save PNG.
+    ``footer`` is a callable returning the provenance line for the export."""
+    from datetime import datetime
+
+    from PySide6.QtWidgets import QFileDialog
+
+    if fit is not None:
+        toggle = button(fit_text, None, "Flat", tip="Switch between axes fitted to the data and axes that start at "
+                                                    "their floor (zero for clock and power)")
+        toggle.setCheckable(True)
+        toggle.toggled.connect(fit)
+        panel.add_action(toggle)
+    else:
+        toggle = None
+
+    def save():
+        stamp = datetime.now().strftime("%Y%m%d-%H%M")
+        path, _ = QFileDialog.getSaveFileName(panel, "Save chart as PNG", f"oc-optimize-{name}-{stamp}.png",
+                                              "PNG image (*.png)")
+        if path:
+            chart_image(chart, f"OC Optimize · {footer()} · {datetime.now():%Y-%m-%d %H:%M}").save(path, "PNG")
+
+    panel.add_action(button("Save PNG…", save, "Flat", tip="Save this chart with its data-source footer"))
+    return toggle
+
+
+def explain(exc):
+    """A plain-language cause for an exception; the exact text stays
+    available as detail. Never shows a bare exception string as the message."""
+    import sqlite3
+
+    name = type(exc).__name__
+    text = str(exc)
+    if isinstance(exc, PermissionError):
+        return "Windows denied access to the file (another program may have it open)."
+    if isinstance(exc, FileNotFoundError):
+        return "The file no longer exists at that location."
+    if isinstance(exc, sqlite3.DatabaseError) or "database" in text.lower():
+        return "The journal could not be read: it may be locked by a running job or damaged."
+    if isinstance(exc, (ValueError, KeyError)) and ("JSON" in text or name == "JSONDecodeError"):
+        return "A record in the file is not valid JSON."
+    if isinstance(exc, OSError):
+        return "The operating system refused the operation."
+    return "The backend reported a problem."
+
+
+def show_error(parent, title, what, exc, next_step=""):
+    """Error dialog: what failed, why (in plain words), what to do next; the
+    backend's exact message behind Show Details."""
+    from PySide6.QtWidgets import QMessageBox
+
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Warning)
+    box.setWindowTitle(title)
+    box.setText(what)
+    box.setInformativeText(" ".join(x for x in (explain(exc), next_step) if x))
+    detail = getattr(exc, "detail", "")
+    box.setDetailedText(f"{type(exc).__name__}: {exc}" + (f"\n\n{detail}" if detail else ""))
+    box.exec()

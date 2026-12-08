@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QComboBox, QHeaderView, QLineEdit, QPlainTextEdit
 from .. import theme
 from ..services.device import sample_from_status
 from ..widgets.chart import Series, TraceChart
-from ..widgets.common import Panel, Sheet, label
+from ..widgets.common import Panel, Sheet, explain, label
 from ..widgets.delegates import ProvenanceDelegate, mode_text, workload_text
 from .base import Page
 
@@ -174,7 +174,7 @@ class HistoryPage(Page):
         col.setContentsMargins(theme.SM, theme.SM, theme.SM, theme.SM)
         self.sheet = Sheet([("id", "Trial"), ("outcome", "Outcome"), ("fault", "Fault"), ("mode", "Evidence mode"),
                             ("campaign", "Campaign"), ("rollback", "Rollback verified"), ("gpu", "GPU"),
-                            ("app", "App version"), ("samples", "Samples")], label_width=120)
+                            ("app", "App version"), ("samples", "Samples")], label_width=120, wrap=("fault",))
         col.addWidget(self.sheet)
         col.addStretch(1)
         self.detail.addTab(summary, "Summary")
@@ -184,6 +184,7 @@ class HistoryPage(Page):
             Series("clock_mhz", "Clock", "MHz", "trace_clock", "left", 0, sc["clock_mhz"]),
             Series("power_w", "Power", "W", "trace_power", "right", 0, sc["power_w"], 1),
         ], window_s=60, title="Trial telemetry")
+        self.chart.empty_text = "Select a trial to plot its recorded clock and power. Trials without telemetry stay empty."
         self.detail.addTab(self.chart, "Telemetry")
         self.raw = QPlainTextEdit()
         self.raw.setReadOnly(True)
@@ -214,7 +215,7 @@ class HistoryPage(Page):
             except FileNotFoundError:
                 self.reader = None
             except Exception as exc:  # sqlite3.Error, malformed JSON: show, don't crash
-                error = f"Journal unreadable: {exc}"
+                error = f"Journal could not be read. {explain(exc)} ({type(exc).__name__}: {exc})"
         self.model.set_rows(rows)
         for box, values in ((self.kind, {r.kind for r in rows}), (self.outcome, {r.outcome for r in rows}),
                             (self.mode, {r.provenance.badge for r in rows})):
@@ -244,6 +245,13 @@ class HistoryPage(Page):
         for r in self.model.rows:
             modes[r.provenance.badge] = modes.get(r.provenance.badge, 0) + 1
         split = " · ".join(f"{k} {v}" for k, v in sorted(modes.items()))
+        if self.model.rows and not self.proxy.rowCount():
+            self.count.setText(f"No trials match these filters (0 of {len(self.model.rows)}). "
+                               "Clear the search box or set the filters back to All.")
+            return
+        if not self.model.rows:
+            self.count.setText(f"No trials recorded yet. Optimize and Stability runs add them · {self.reader.path}")
+            return
         self.count.setText(f"{self.proxy.rowCount()} of {len(self.model.rows)} trials"
                            + (f" · {split}" if split else "") + f" · {self.reader.path}")
 
@@ -264,7 +272,8 @@ class HistoryPage(Page):
         except Exception as exc:
             self._clear_detail()
             self.sheet.set("id", t.id)
-            self.sheet.set("fault", f"Record unreadable: {exc}", theme.current().fault)
+            self.sheet.set("fault", f"This record could not be read. {explain(exc)}", theme.current().fault)
+            self.sheet.values["fault"].setToolTip(f"{type(exc).__name__}: {exc}")
             return
         p = theme.current()
         kind = OUTCOME_KIND.get(t.outcome)

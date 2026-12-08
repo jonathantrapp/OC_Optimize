@@ -8,13 +8,62 @@ import sys
 from PySide6 import __version__ as pyside_version
 from PySide6.QtCore import Qt, qVersion
 from PySide6.QtGui import QStandardItem, QStandardItemModel
-from PySide6.QtWidgets import QHeaderView, QMessageBox, QSplitter, QTableView, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QGridLayout, QHeaderView, QLabel, QMessageBox, QSplitter, QTableView, QVBoxLayout,
+                               QWidget)
 
 from .. import theme
 from ..services.commands import Commands
-from ..widgets.common import Panel, Sheet, StatusChip, button
+from ..widgets.common import Panel, Sheet, StatusChip, button, explain, show_error
 from ..widgets.jobs import JobConsole, confirm_and_run
 from .base import Page
+
+
+
+def _detail_item(text, exc):
+    item = QStandardItem(text)
+    item.setToolTip(f"{type(exc).__name__}: {exc}")
+    return item
+
+
+class CheckRows(QWidget):
+    """One row per check: name and purpose, last result, and a button at its
+    natural width. ``set(key, text, color)`` matches :class:`Sheet`."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.grid = QGridLayout(self)
+        self.grid.setContentsMargins(0, 0, 0, 0)
+        self.grid.setHorizontalSpacing(theme.MD)
+        self.grid.setVerticalSpacing(theme.SM)
+        self.grid.setColumnStretch(0, 1)
+        self.values = {}
+
+    def add(self, key, title, purpose, btn):
+        row = self.grid.rowCount()
+        text = QWidget()
+        box = QVBoxLayout(text)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(0)
+        name = QLabel(title)
+        name.setObjectName("Value")
+        about = QLabel(purpose)
+        about.setObjectName("Caption")
+        about.setWordWrap(True)
+        box.addWidget(name)
+        box.addWidget(about)
+        value = QLabel("—")
+        value.setMinimumWidth(56)
+        self.values[key] = value
+        self.grid.addWidget(text, row, 0)
+        self.grid.addWidget(value, row, 1, Qt.AlignmentFlag.AlignVCenter)
+        self.grid.addWidget(btn, row, 2, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight)
+        return btn
+
+    def set(self, key, text, color=None):
+        w = self.values[key]
+        w.setText("—" if text in (None, "") else str(text))
+        p = theme.current()
+        w.setStyleSheet(f"color: {color or (p.text if text not in (None, '', '—', 'Not run yet') else p.text_dim)};")
 
 
 class DiagnosticsPage(Page):
@@ -43,11 +92,13 @@ class DiagnosticsPage(Page):
         col.addWidget(safety)
 
         tools = Panel("Checks")
-        self.doctor_btn = tools.add(button("Installation check (doctor)", self._doctor,
-                                           tip="Verifies the native bundle manifest and interface (read-only)"))
-        self.selftest_btn = tools.add(button("Watchdog self-test (no GPU)", self._selftest,
-                                             tip="Drills the watchdog process and the emergency-stop latch"))
-        self.result = Sheet([("doctor", "Last doctor"), ("selftest", "Last self-test")], label_width=110)
+        self.result = CheckRows()
+        self.doctor_btn = self.result.add(
+            "doctor", "Installation check", "Native bundle manifest and interface. Read-only.",
+            button("Run doctor", self._doctor, tip="Verifies the native bundle manifest and interface (read-only)"))
+        self.selftest_btn = self.result.add(
+            "selftest", "Watchdog self-test", "Drills the watchdog and emergency-stop latch. No GPU access.",
+            button("Run self-test", self._selftest, tip="Drills the watchdog process and the emergency-stop latch"))
         tools.add(self.result)
         col.addWidget(tools)
 
@@ -78,6 +129,12 @@ class DiagnosticsPage(Page):
         table.setWordWrap(False)
         table.setAccessibleName("Events")
         events.add(table, 1)
+        self.events_empty = QLabel("No events recorded. The watchdog, controller and recovery jobs log here when "
+                                   "they run; an empty list on a new install is normal.")
+        self.events_empty.setObjectName("Caption")
+        self.events_empty.setWordWrap(True)
+        self.events_empty.setContentsMargins(theme.SM, theme.XS, theme.SM, theme.XS)
+        events.add(self.events_empty)
         rcol.addWidget(events, 3)
         console = Panel("Backend output").set_flush()
         console.body_layout.setContentsMargins(theme.SM, theme.SM, theme.SM, theme.SM)
@@ -119,11 +176,12 @@ class DiagnosticsPage(Page):
                     self.events.appendRow(items)
             except Exception as exc:
                 self.events.appendRow([QStandardItem("—"), QStandardItem("gui"), QStandardItem(""),
-                                       QStandardItem(f"Journal unreadable: {exc}")])
+                                       _detail_item(f"Journal could not be read. {explain(exc)}", exc)])
+        self.events_empty.setVisible(self.events.rowCount() == 0)
         for key, name in (("doctor", "doctor.json"), ("selftest", "selftest.json")):
             path = self.session.work / "out" / name
             if not path.is_file():
-                self.result.set(key, "not run")
+                self.result.set(key, "Not run yet")
                 continue
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
@@ -181,4 +239,5 @@ class DiagnosticsPage(Page):
         try:
             self.session.runner.start(spec)
         except (ValueError, RuntimeError, OSError) as exc:
-            QMessageBox.critical(self, "Could not start", str(exc))
+            show_error(self, "Could not start", "The backend command did not start.", exc,
+                       "Check that the OC Optimize backend is installed (Diagnostics → Doctor).")

@@ -27,6 +27,8 @@ class Palette:
     fault_bg: str
     accent_hover: str = "#7BBBEA"
     screen: str = "#141718"  # plot area: one step darker than its panel, like an instrument screen
+    title_bar: str = "#1E2225"  # panel title strip
+    control: str = "#1E2225"  # button and input fill
     trace_clock: str = "#E8C547"
     trace_voltage: str = "#4FC8D9"
     trace_power: str = "#D9739F"
@@ -45,10 +47,15 @@ DARK = Palette(
     border="#2F353A", grid="#24292D", text="#E4E7E5", text_dim="#A3ABAF", text_faint="#80888D",
     accent="#4FA3E0", accent_dim="#1F3A50", ok="#5BBF74", warn="#E0B03E", fault="#E5574F", fault_bg="#3A1C1B",
 )
+# Light: white instrument panels on a cool paper ground. Title strips are
+# the panel's own white with a hairline, not a grey bar; borders are lighter
+# and text darker than a stock Windows utility, so hierarchy comes from type
+# and spacing rather than from grey fills.
 LIGHT = replace(
-    DARK, bg="#E9ECEC", surface="#F7F8F8", surface_alt="#EEF0F1", surface_raised="#E2E6E8",
-    border="#C5CCD0", grid="#E1E5E7", text="#15191B", text_dim="#4C565B", text_faint="#636C71", screen="#FCFDFD",
-    accent="#1C6FB0", accent_dim="#CFE2F2", accent_hover="#2A82C7", ok="#237A3B", warn="#8A6100", fault="#B3261E", fault_bg="#F6DCDA",
+    DARK, bg="#EEF1F3", surface="#FFFFFF", surface_alt="#F5F7F8", surface_raised="#EAF0F5",
+    border="#D3D9DD", grid="#E6EAED", text="#101518", text_dim="#465157", text_faint="#5E686E", screen="#FBFCFD",
+    title_bar="#FFFFFF", control="#FFFFFF",
+    accent="#1667A8", accent_dim="#DCEAF6", accent_hover="#1F78BF", ok="#1F7536", warn="#875F00", fault="#B3261E", fault_bg="#FBE4E2",
     trace_clock="#A88A10", trace_voltage="#1F8796", trace_power="#A8436F", trace_temp="#B8581C",
     trace_hotspot="#B3261E", trace_memory="#3F8A30", trace_stock="#6E777C", trace_limit="#B3261E",
 )
@@ -217,20 +224,21 @@ QToolTip {{ background: {p.surface_raised}; color: {p.text}; border: 1px solid {
 QFrame#Panel {{ background: {p.surface}; border: 1px solid {p.border}; }}
 QLabel#PanelTitle {{ background: {p.surface_alt}; color: {p.text}; font-size: {SECTION}pt; font-weight: 600;
   padding: 0 {SM}px; border-bottom: 1px solid {p.border}; min-height: {TITLE_H}px; max-height: {TITLE_H}px; }}
-QWidget#PanelTitleBar {{ background: {p.surface_alt}; border-bottom: 1px solid {p.border}; }}
+QWidget#PanelTitleBar {{ background: {p.title_bar}; border-bottom: 1px solid {p.border}; }}
 QLabel#PanelTitleText {{ color: {p.text}; font-size: {SECTION}pt; font-weight: 600; background: transparent; }}
 QLabel#PageTitle {{ color: {p.text}; font-size: {PAGE}pt; font-weight: 600; }}
 QLabel#Dim, QLabel#Unit {{ color: {p.text_dim}; }}
 QLabel#Caption {{ color: {p.text_dim}; font-size: {CAPTION}pt; }}
 QLabel#Faint {{ color: {p.text_faint}; }}
 QLabel#Value {{ color: {p.text}; }}
+QLabel#SheetHeading {{ color: {p.text_dim}; font-size: {CAPTION}pt; font-weight: 600; border-bottom: 1px solid {p.grid}; }}
 
 /* Navigation rail */
 QWidget#NavRail {{ background: {p.bg}; border-right: 1px solid {p.border}; }}
 QListWidget#Nav {{ background: {p.bg}; border: none; outline: 0; padding-top: 0; }}
-QListWidget#Nav::item {{ height: {TOOL_H}px; padding-left: {MD}px; color: {p.text_dim}; border-left: 2px solid transparent; }}
-QListWidget#Nav::item:hover {{ background: {p.surface}; color: {p.text}; }}
-QListWidget#Nav::item:selected {{ background: {p.accent_dim}; color: {p.text}; border-left: 2px solid {p.accent}; }}
+QListWidget#Nav::item {{ height: {TOOL_H}px; padding-left: {MD}px; color: {p.text_dim}; margin: 0 {XS}px; border-radius: {RADIUS}px; }}
+QListWidget#Nav::item:hover {{ background: {p.surface_alt}; color: {p.text}; }}
+QListWidget#Nav::item:selected {{ background: {p.accent_dim}; color: {p.text}; font-weight: 600; }}
 QListWidget#Nav::item:disabled {{ color: {p.text_faint}; padding-left: {MD}px; padding-top: {SM}px; }}
 QListWidget#Nav:focus {{ background: {p.bg}; }}
 
@@ -241,7 +249,7 @@ QLabel#FaultText {{ color: {p.fault}; font-weight: 600; }}
 QLabel#FaultDetail {{ color: {p.text}; }}
 
 /* Buttons */
-QPushButton {{ background: {p.surface_alt}; color: {p.text}; border: 1px solid {p.border}; border-radius: {RADIUS}px;
+QPushButton {{ background: {p.control}; color: {p.text}; border: 1px solid {p.border}; border-radius: {RADIUS}px;
   min-height: {CONTROL_H - 2}px; padding: 0 {MD}px; }}
 QPushButton:hover {{ background: {p.surface_raised}; }}
 QPushButton:pressed {{ background: {p.border}; }}
@@ -257,12 +265,24 @@ QPushButton#Destructive {{ color: {p.fault}; }}
 QPushButton#Destructive:disabled {{ color: {p.text_faint}; }}
 QPushButton#Flat {{ background: transparent; border: none; color: {p.accent}; padding: 0 {XS}px; }}
 QPushButton#Flat:hover {{ text-decoration: underline; }}
+QPushButton#Flat:disabled {{ color: {p.text_faint}; background: transparent; }}
+
+/* Guided steps */
+QFrame#StepRow {{ background: transparent; border: 1px solid transparent; }}
+QFrame#StepRow[state="current"] {{ background: {p.surface_raised}; border: 1px solid {p.accent}; }}
+QFrame#Rule {{ background: {p.grid}; border: none; }}
+QLabel#StepTag {{ color: {p.text_dim}; border: 1px solid {p.border}; border-radius: {RADIUS}px; padding: 0 {XS}px;
+  font-size: {CAPTION}pt; }}
+QLabel#StepNote {{ color: {p.text}; }}
+QLabel#StepTag[state="current"] {{ color: {p.accent}; border-color: {p.accent}; font-weight: 600; }}
+QLabel#StepTag[state="done"] {{ color: {p.ok}; border-color: {p.ok}; }}
+QLabel#StepTag[state="blocked"] {{ color: {p.warn}; border-color: {p.warn}; }}
 QPushButton:checked {{ background: {p.accent_dim}; border-color: {p.accent}; }}
 
 /* Inputs */
 QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QTextEdit {{
-  background: {p.surface_alt}; color: {p.text}; border: 1px solid {p.border}; border-radius: {RADIUS}px;
-  min-height: {CONTROL_H - 2}px; padding: 0 {XS}px; selection-background-color: {p.accent_dim}; }}
+  background: {p.control}; color: {p.text}; border: 1px solid {p.border}; border-radius: {RADIUS}px;
+  min-height: {CONTROL_H - 2}px; padding: 0 {XS}px; selection-background-color: {p.accent_dim}; selection-color: {p.text}; }}
 QPlainTextEdit, QTextEdit {{ padding: {XS}px; }}
 QAbstractSpinBox::up-button, QAbstractSpinBox::down-button {{ width: 0; border: none; }}
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus {{ border: 1px solid {p.accent}; }}
@@ -280,7 +300,7 @@ QCheckBox::indicator:focus {{ border-color: {p.accent}; }}
 QTableView, QTreeView, QListView {{ background: {p.surface}; alternate-background-color: {p.surface_alt}; color: {p.text};
   border: none; gridline-color: {p.grid}; selection-background-color: {p.accent_dim}; selection-color: {p.text}; outline: 0; }}
 QTableView:focus, QTreeView:focus {{ border: 1px solid {p.accent}; }}
-QHeaderView::section {{ background: {p.surface_alt}; color: {p.text_dim}; border: none; border-bottom: 1px solid {p.border};
+QHeaderView::section {{ background: {p.title_bar}; color: {p.text_dim}; border: none; border-bottom: 1px solid {p.border};
   border-right: 1px solid {p.grid}; padding: 0 {XS + 2}px; font-size: {CAPTION}pt; min-height: {ROW_H}px; }}
 QTableCornerButton::section {{ background: {p.surface_alt}; border: none; }}
 

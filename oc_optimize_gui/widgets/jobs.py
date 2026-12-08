@@ -3,7 +3,7 @@
 import re
 import time
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QPlainTextEdit,
                                QProgressBar, QVBoxLayout, QWidget)
@@ -17,30 +17,42 @@ FAIL_WORDS = re.compile(r"\b(fail|failed|error|refused|latched|tripped|aborted|r
 PASS_WORDS = re.compile(r"\b(passed|completed|saved|verified)\b", re.I)
 
 
-class JobConsole(QWidget):
-    """Shows the running backend command's output, a progress/ETA bar and
-    stop controls. Listens to the session's JobRunner."""
+def _clock(seconds):
+    seconds = max(0, int(seconds))
+    h, rest = divmod(seconds, 3600)
+    return f"{h}:{rest // 60:02d}:{rest % 60:02d}" if h else f"{rest // 60:02d}:{rest % 60:02d}"
 
-    def __init__(self, session, parent=None, filter_commands=None):
+
+class JobConsole(QWidget):
+    """The running backend command: state, current activity, progress with
+    elapsed and estimated remaining time, stop controls and the raw output.
+
+    ``collapsible`` puts the raw output behind a Show output toggle so an
+    idle console costs one line, not half the page. The output opens by
+    itself when a job fails, so the backend's reason is never hidden."""
+
+    expandedChanged = Signal(bool)
+
+    def __init__(self, session, parent=None, filter_commands=None, collapsible=False, collapsed=False):
         super().__init__(parent)
         self.session = session
         self.filter = set(filter_commands or ())
         self.mine = False
+        self.spec = None
+        self.lines = 0
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(theme.XS)
         top = QHBoxLayout()
+        top.setSpacing(theme.SM)
         self.state = StatusChip("pending", "No job running")
-        self.elapsed = label("", "caption_num", "Caption")
         self.stop_btn = button("Stop", self._stop, "Destructive",
                                tip="Ask the backend to stop; it restores and verifies stock (Ctrl+.)")
         self.kill_btn = button("Kill process", self._kill, "Destructive",
                                tip="Last resort: the watchdog rolls back; run Recover afterwards")
         self.stop_btn.setEnabled(False)
         self.kill_btn.hide()
-        top.addWidget(self.state)
-        top.addStretch(1)
-        top.addWidget(self.elapsed)
+        top.addWidget(self.state, 1)
         top.addWidget(self.stop_btn)
         top.addWidget(self.kill_btn)
         lay.addLayout(top)
@@ -48,14 +60,35 @@ class JobConsole(QWidget):
         self.progress.setTextVisible(False)
         self.progress.setRange(0, 1000)
         self.progress.setValue(0)
+        self.progress.setFixedHeight(6)
+        self.progress.setAccessibleName("Job progress")
         lay.addWidget(self.progress)
+        times = QHBoxLayout()
+        times.setSpacing(theme.MD)
+        self.elapsed = label("Elapsed  —", "caption_num", "Caption")
+        self.remaining = label("", "caption_num", "Caption")
+        times.addWidget(self.elapsed)
+        times.addWidget(self.remaining)
+        times.addStretch(1)
+        self.toggle = button("Show output", self._toggle, "Flat", tip="Show or hide the backend's raw output")
+        self.toggle.setVisible(collapsible)
+        times.addWidget(self.toggle)
+        lay.addLayout(times)
+        self.activity = label("", obj="Dim")
+        self.activity.setWordWrap(True)
+        self.activity.setAccessibleName("Current activity")
+        self.activity.hide()
+        lay.addWidget(self.activity)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(MAX_LINES)
         self.log.setFont(theme.font("caption", mono=True))
         self.log.setAccessibleName("Backend output")
-        self.log.setPlaceholderText("Backend output appears here.")
+        self.log.setPlaceholderText("Backend output appears here while a command runs.")
         lay.addWidget(self.log, 1)
+        self.expanded = not (collapsible and collapsed)
+        self.log.setVisible(self.expanded)
+        self._label_toggle()
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.TimerType.VeryCoarseTimer)
         self.timer.timeout.connect(self._tick)
@@ -63,6 +96,20 @@ class JobConsole(QWidget):
         runner.started.connect(self._started)
         runner.line.connect(self._line)
         runner.finished.connect(self._finished)
+
+    # ---- output disclosure
+    def set_expanded(self, on):
+        self.expanded = bool(on)
+        self.log.setVisible(self.expanded)
+        self._label_toggle()
+        self.expandedChanged.emit(self.expanded)
+
+    def _toggle(self):
+        self.set_expanded(not self.expanded)
+
+    def _label_toggle(self):
+        count = f" ({self.lines} lines)" if self.lines else ""
+        self.toggle.setText(("Hide output" if self.expanded else "Show output") + count)
 
     def _relevant(self, spec):
         return not self.filter or spec.command in self.filter
@@ -72,7 +119,11 @@ class JobConsole(QWidget):
         if not self.mine:
             return
         self.log.clear()
+        self.lines = 0
+        self._label_toggle()
         self.state.set("running", spec.title)
+        self.activity.setText("Starting the backend…")
+        self.activity.show()
         self.stop_btn.setEnabled(True)
         self.kill_btn.hide()
         self.spec = spec
@@ -97,22 +148,29 @@ class JobConsole(QWidget):
         cursor.insertText(text + "\n", fmt)
         self.log.setTextCursor(cursor)
         self.log.ensureCursorVisible()
+        self.lines += 1
+        if stream != "host" and text.strip():
+            self.activity.setText(text.strip()[:240])
+        if self.lines % 20 == 1:
+            self._label_toggle()
 
     def _tick(self):
         runner = self.session.runner
         if not runner.started_at:
             return
         seconds = time.monotonic() - runner.started_at
-        text = f"{int(seconds // 60):02d}:{int(seconds % 60):02d}"
-        spec = getattr(self, "spec", None)
+        self.elapsed.setText(f"Elapsed  {_clock(seconds)}")
+        spec = self.spec
         if spec and spec.estimate_s:
             share = min(0.99, seconds / spec.estimate_s)
             self.progress.setValue(int(share * 1000))
-            remaining = max(0, spec.estimate_s - seconds)
-            text += f" · ~{int(remaining // 60)} min left (estimate)"
+            remaining = spec.estimate_s - seconds
+            self.remaining.setText(f"Remaining  ~{_clock(remaining)} (estimate)" if remaining > 0
+                                   else "Remaining  past the estimate")
+        else:
+            self.remaining.setText("Remaining  no estimate for this command")
         if runner.stop_requested_at and time.monotonic() - runner.stop_requested_at > 30:
             self.kill_btn.show()
-        self.elapsed.setText(text)
 
     def _finished(self, spec, code, seconds):
         if not self.mine:
@@ -122,13 +180,20 @@ class JobConsole(QWidget):
         self.kill_btn.hide()
         self.progress.setRange(0, 1000)
         self.progress.setValue(1000 if code == 0 else 0)
+        self.elapsed.setText(f"Took  {_clock(seconds)}")
+        self.remaining.setText("")
         if code == 0:
-            self.state.set("pass", f"{spec.title}: completed in {seconds / 60:.1f} min")
+            self.state.set("pass", f"{spec.title}: completed")
         elif code == 130:
-            self.state.set("inconclusive", f"{spec.title}: stopped")
+            self.state.set("inconclusive", f"{spec.title}: stopped; stock restored by the backend")
         else:
             self.state.set("fail", f"{spec.title}: failed (exit {code})")
+            self.activity.setText("The backend's reason is in the output below. Diagnostics → Recover if the "
+                                  "e-stop latched.")
+            if not self.expanded:
+                self.set_expanded(True)
         self._line(f"Exit code {code} after {seconds:.0f} s", "host")
+        self._label_toggle()
 
     def _stop(self):
         self.session.runner.request_stop()
@@ -226,6 +291,9 @@ def confirm_and_run(parent, session, spec):
     try:
         session.runner.start(spec)
     except (ValueError, RuntimeError, OSError) as exc:
-        QMessageBox.critical(parent, "Could not start the command", str(exc))
+        from .common import show_error
+
+        show_error(parent, "Could not start the command", "The backend command did not start; nothing was changed "
+                   "on the GPU.", exc, "Check the installation in Diagnostics, then try again.")
         return False
     return True

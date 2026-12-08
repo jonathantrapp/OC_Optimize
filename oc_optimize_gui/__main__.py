@@ -80,6 +80,16 @@ def render(window, app, session, out, seconds):
         path = out / f"{index + 1:02d}-{name}.png"
         window.grab().save(str(path))
         paths.append(path)
+        if hasattr(page, "_set_mode"):  # Optimize: also the other view, then restore
+            current = page.stack.currentIndex()
+            page._set_mode(1 - current, save=False)
+            for _ in range(3):
+                app.processEvents()
+            other = "advanced" if current == 0 else "guided"
+            path = out / f"{index + 1:02d}b-{name}-{other}.png"
+            window.grab().save(str(path))
+            paths.append(path)
+            page._set_mode(current, save=False)
     return paths
 
 

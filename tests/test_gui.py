@@ -268,7 +268,7 @@ class SafetyWiringTests(unittest.TestCase):
         # crashy has no passing run; flaky passed once but also had a TDR, so
         # it is flagged and ranked below the stable configurations.
         self.assertEqual([(r[0], r[6]) for r in page.bars.rows], [("fast", ""), ("stock", ""), ("flaky", "unstable")])
-        self.assertIn("2 run(s) that did not pass", page.caveat.text())
+        self.assertIn("2 run(s) in this scope did not pass", page.caveat.text())
         self.assertIn("workload", page.caveat.text())
         # Labelling holds moves them into their own comparison group.
         page.labels.set(["1", "0"], "Steel Nomad")
@@ -276,6 +276,83 @@ class SafetyWiringTests(unittest.TestCase):
         self.assertIn("Hold: Steel Nomad", [page.bench.itemText(i) for i in range(page.bench.count())])
         page.bench.setCurrentText("Hold: Steel Nomad")
         self.assertEqual(sorted(r[0] for r in page.bars.rows), ["fast", "stock"])
+
+    def test_console_collapses_when_idle_and_opens_itself_on_failure(self):
+        from types import SimpleNamespace
+
+        from oc_optimize_gui.widgets.jobs import JobConsole
+
+        s = self.session()
+        console = JobConsole(s, collapsible=True, collapsed=True)
+        seen = []
+        console.expandedChanged.connect(seen.append)
+        self.assertFalse(console.expanded)
+        self.assertTrue(console.log.isHidden())
+        spec = SimpleNamespace(command="gate", title="Integration gate", estimate_s=120)
+        console._started(spec)
+        console._line("[gate] P0 core offset round trip", "out")
+        self.assertIn("P0 core offset", console.activity.text())
+        self.assertFalse(console.expanded, "a running job must not force the output open")
+        console._finished(spec, 0, 30.0)
+        self.assertFalse(console.expanded, "a passing job leaves the output collapsed")
+        console._started(spec)
+        console._finished(spec, 2, 31.0)
+        self.assertTrue(console.expanded, "a failed job opens the output so the reason is visible")
+        self.assertFalse(console.log.isHidden())
+        self.assertEqual(seen, [True])
+        self.assertIn("lines", console.toggle.text())
+
+    def test_unstable_and_revoked_profiles_never_rank_as_daily(self):
+        from types import SimpleNamespace
+
+        from oc_optimize_gui.services.profiles import (DAILY, REFERENCE, REVOKED, UNSTABLE, UNTESTED,
+                                                       ProfileEntry, standing)
+
+        passed = [{"outcome": "passed", "at": "2026-12-01T10:00:00"}]
+        daily = ProfileEntry(Path("a.json"), {"tier": "daily-candidate", "validation": passed})
+        self.assertEqual(standing(daily)[0], DAILY)
+        crash = SimpleNamespace(verdict="unstable", summary=lambda: "Driver reset in 1 of 3 holds")
+        rank, kind, label, reason = standing(daily, crash)
+        self.assertEqual((rank, kind), (UNSTABLE, "fail"))
+        self.assertIn("Driver reset", reason)
+        failed = ProfileEntry(Path("b.json"), {"tier": "daily-candidate", "validation": passed + [
+            {"outcome": "driver_reset", "at": "2026-12-02T10:00:00", "fault": "TDR"}]})
+        self.assertEqual(standing(failed)[0], REVOKED)
+        revoked = ProfileEntry(Path("c.json"), {"tier": "validated", "validation": passed,
+                                                "revoked": [{"at": "2026-12-03", "outcome": "limit"}]})
+        self.assertEqual(standing(revoked)[0], REVOKED)
+        self.assertEqual(standing(daily, applies=False)[0], REFERENCE, "another card's curve is reference only")
+        self.assertEqual(standing(ProfileEntry(Path("d.json"), {"tier": "screened"}))[0], UNTESTED)
+        self.assertLess(DAILY, UNTESTED)
+        self.assertLess(REVOKED, UNSTABLE)
+
+    def test_benchmark_scope_drops_rows_that_did_not_record_the_field(self):
+        from oc_optimize_gui.pages.benchmarks import compatible, normalize_score
+
+        rows = [
+            {"date": "2026-12-01", "gpu": "gpu-a", "power_limit_w": 220.0},
+            {"date": "2026-12-01", "gpu": "gpu-a", "power_limit_w": 240.0},
+            {"date": "2026-12-02", "gpu": "gpu-b", "power_limit_w": 220.0},
+            normalize_score({"date": "2026-12-01", "board_w": ""}),
+        ]
+        self.assertEqual(len(compatible(rows)), 4)
+        self.assertEqual(len(compatible(rows, gpu="gpu-a")), 2)
+        self.assertEqual(len(compatible(rows, limit=220.0)), 2, "a row with no recorded limit cannot match one")
+        self.assertEqual(len(compatible(rows, gpu="gpu-a", limit=220.0, session="2026-12-01")), 1)
+        self.assertEqual(normalize_score({"board_w": "230"})["power_limit_w"], 230.0)
+        self.assertEqual(normalize_score({"board_w": "x"})["metric"], "score")
+
+    def test_chart_png_carries_a_footer_naming_its_source(self):
+        from oc_optimize_gui.widgets.common import chart_image
+
+        s = self.session()
+        from oc_optimize_gui.widgets.chart import Series, TraceChart
+
+        chart = TraceChart(s.buffer, [Series("clock_mhz", "Clock", "MHz", "trace_clock", "left", 0, 2500)])
+        chart.resize(400, 200)
+        image = chart_image(chart, "Clock · SIMULATED")
+        self.assertGreater(image.height(), 200)
+        self.assertEqual(image.width(), 400)
 
     def test_evidence_marks_driver_resets_unstable_and_envelope_stops_not(self):
         from oc_optimize_gui.services.evidence import CRASH, ENVELOPE, INCONCLUSIVE, PASS, classify_hold

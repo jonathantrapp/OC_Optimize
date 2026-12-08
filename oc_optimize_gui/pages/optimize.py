@@ -10,7 +10,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGridLayout,
-                               QButtonGroup, QHBoxLayout, QLineEdit, QPushButton, QScrollArea, QSpinBox, QSplitter,
+                               QButtonGroup, QHBoxLayout, QLineEdit, QPushButton, QSpinBox, QSplitter,
                                QStackedWidget, QVBoxLayout, QWidget)
 
 from oc_optimize import budget
@@ -18,7 +18,7 @@ from oc_optimize import budget
 from .. import theme
 from ..services.commands import Commands, VfParams, VramParams
 from ..services.profiles import discover
-from ..widgets.common import Panel, Sheet, StatusChip, button, label
+from ..widgets.common import FitScrollArea, Panel, Sheet, StatusChip, button, label
 from ..widgets.jobs import JobConsole, confirm_and_run
 from .base import Page
 from .optimize_guided import GuidedFlow
@@ -162,7 +162,8 @@ class OptimizePage(Page):
         rcol.addWidget(est)
         console = Panel("Backend output").set_flush()
         self.console = JobConsole(session, filter_commands={"hardware-integration-test", "hardware-vf-scan",
-                                                            "hardware-vram-scan", "hardware-validate-profile"})
+                                                            "hardware-vram-scan", "hardware-validate-profile"},
+                                  collapsible=True, collapsed=True)
         console.body_layout.setContentsMargins(theme.SM, theme.SM, theme.SM, theme.SM)
         console.add(self.console, 1)
         self._advanced_console = console
@@ -192,18 +193,28 @@ class OptimizePage(Page):
         self.guided = GuidedFlow(self)
         # Scroll instead of squeezing: wrapped step text must never overlap
         # at the 1100 x 680 minimum window or at large text scaling.
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setWidget(self.guided)
+        scroll = self.guided_scroll = FitScrollArea(self.guided)
         guided.addWidget(scroll)
-        self.guided_console = Panel("Backend output").set_flush()
+        # Run status: one compact panel while idle (state, progress, elapsed,
+        # remaining, current activity); the raw output opens on demand.
+        side = QWidget()
+        self.guided_side = QVBoxLayout(side)
+        self.guided_side.setContentsMargins(0, 0, 0, 0)
+        self.guided_side.setSpacing(theme.XS)
+        self.guided_console = Panel("Run status").set_flush()
         self.guided_console.body_layout.setContentsMargins(theme.SM, theme.SM, theme.SM, theme.SM)
-        guided.addWidget(self.guided_console)
-        guided.setStretchFactor(0, 3)
-        guided.setStretchFactor(1, 2)
-        guided.setSizes([700, 480])
+        self.guided_next = label("", obj="Dim")
+        self.guided_next.setWordWrap(True)
+        self.guided_console.add(self.guided_next)
+        self.guided_side.addWidget(self.guided_console)
+        self.guided_side.addStretch(1)
+        side.setMinimumWidth(300)
+        guided.addWidget(side)
+        guided.setStretchFactor(0, 1)
+        guided.setStretchFactor(1, 0)
+        guided.setSizes([820, 360])
+        self.guided_expanded = False
+        self.console.expandedChanged.connect(self._console_expanded)
         self.stack.addWidget(guided)
         self.stack.addWidget(split)
         self.advanced_split, self.guided_split = split, guided
@@ -230,10 +241,20 @@ class OptimizePage(Page):
         host = self.guided_console if index == 0 else self._advanced_console
         host.body_layout.addWidget(self.console, 1)
         self.console.show()
+        self.console.toggle.setVisible(index == 0)
+        self.console.set_expanded(self.guided_expanded if index == 0 else True)
         if save:
             self.settings.setValue("optimize/mode", "advanced" if index else "guided")
-        self.subtitle.setText("Six steps from a stock card to a validated profile" if index == 0 else
+        self.subtitle.setText("Six steps from a stock card to a tested profile" if index == 0 else
                               "Supervised characterization → candidate profiles → validation")
+
+    def _console_expanded(self, on):
+        """Guided: the run-status panel takes the column's height only while
+        its output is open."""
+        if self.stack.currentIndex() == 0:
+            self.guided_expanded = on
+            self.guided_side.setStretch(0, 1 if on else 0)
+            self.guided_side.setStretch(1, 0 if on else 1)
 
     # ---- parameters
     def _apply_goal(self, *_):
@@ -275,7 +296,8 @@ class OptimizePage(Page):
                                   confirm_seconds=p.confirm_seconds,
                                   memory_max_mhz=self.mem_max.value() if self.mem_on.isChecked() else 0)
         except (ValueError, ZeroDivisionError) as exc:
-            self.estimate.set("hours", f"invalid: {exc}")
+            self.estimate.set("hours", "Bounds out of range")
+            self.estimate.values["hours"].setToolTip(f"The budget model rejected these bounds: {exc}")
             return
         self.estimate.set("probes", est["probes"]["vf_screen_trials"])
         self.estimate.set("confirm", est["probes"]["vf_confirm_trials"])
@@ -308,7 +330,7 @@ class OptimizePage(Page):
         for entry in own:
             self.candidate.addItem(f"{entry.name} · {entry.tier}" + ("" if entry.valid else " · INVALID"), entry)
         if not own:
-            self.candidate.addItem("No candidates for this GPU yet (run step 3)", None)
+            self.candidate.addItem("No candidates for this GPU yet", None)
         self._enable()
 
     def _enable(self):
@@ -343,6 +365,9 @@ class OptimizePage(Page):
 
     def activated(self):
         self.refresh_state()
+        row = self.guided.rows.get(self.guided.current)
+        if row is not None and self.stack.currentIndex() == 0:
+            self.guided_scroll.ensureWidgetVisible(row, 0, theme.LG)
 
     def _run(self, key):
         c = self.commands

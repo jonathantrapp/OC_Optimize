@@ -24,13 +24,17 @@ class CompareBars(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.rows, self.baseline, self.unit = [], None, ""
+        self.metric_label = ""
+        self.from_zero = False
+        self._row_rects = []
+        self.setMouseTracking(True)
         self.setMinimumHeight(80)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.setAccessibleName("Benchmark comparison")
 
     def set_rows(self, rows, baseline=None, unit=""):
         self.rows, self.baseline, self.unit = list(rows), baseline, unit
-        self.setMinimumHeight(max(80, 44 + len(self.rows) * self.ROW))
+        self.setMinimumHeight(max(80, 62 + len(self.rows) * self.ROW))
         self.setAccessibleDescription("; ".join(f"{r[0]} {r[1]:.0f} {unit}" for r in self.rows))
         self.update()
 
@@ -46,17 +50,20 @@ class CompareBars(QWidget):
         painter.setFont(font)
         fm = QFontMetrics(font)
         if not self.rows:
-            painter.setPen(p.q("text_faint"))
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "No results for this benchmark")
+            painter.setPen(p.q("text_dim"))
+            painter.drawText(QRectF(self.rect()).adjusted(24, 0, -24, 0),
+                             Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+                             "No passing results in this scope. Widen the GPU, power limit or session scope, or "
+                             "add a result.")
             return
-        label_w = min(240, max(fm.horizontalAdvance(r[0]) for r in self.rows) + 46)
+        label_w = min(300, max(fm.horizontalAdvance(r[0]) for r in self.rows) + 56)
         right_w = 210
         plot = QRectF(label_w, 6, max(40, self.width() - label_w - right_w), len(self.rows) * self.ROW)
         hi = max(r[3] for r in self.rows)
         lo = min(r[2] for r in self.rows)
         span = max(1.0, hi - lo)
-        x0 = max(0.0, lo - span * 0.15)
-        x1 = hi + span * 0.15
+        x0 = 0.0 if self.from_zero else max(0.0, lo - span * 0.15)
+        x1 = hi + span * (0.05 if self.from_zero else 0.15)
         step = nice_step(x1 - x0, 5)
         v = (x0 // step + 1) * step
         while v < x1:
@@ -82,7 +89,7 @@ class CompareBars(QWidget):
                 painter.fillRect(band, QBrush(p.q("fault"), Qt.BrushStyle.BDiagPattern))
             painter.setPen(p.q("text"))
             painter.drawText(QRectF(4, y, label_w - 50, self.ROW), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                             fm.elidedText(name, Qt.TextElideMode.ElideRight, label_w - 50))
+                             fm.elidedText(name, Qt.TextElideMode.ElideMiddle, label_w - 50))
             painter.setPen(p.q("text_dim"))
             painter.drawText(QRectF(label_w - 44, y, 40, self.ROW), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, badge)
             # Leader from the axis start so rows stay easy to follow.
@@ -122,3 +129,80 @@ class CompareBars(QWidget):
             painter.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
             painter.setPen(p.q("text_dim"))
             painter.drawText(QRectF(x - 60, plot.bottom() + 14, 120, 14), Qt.AlignmentFlag.AlignCenter, "baseline")
+        if self.metric_label:
+            painter.setPen(p.q("text_dim"))
+            painter.drawText(QRectF(plot.left(), plot.bottom() + 14, plot.width(), 14),
+                             Qt.AlignmentFlag.AlignRight, f"{self.metric_label}{' (' + self.unit + ')' if self.unit else ''}"
+                             + ("  ·  axis from zero" if self.from_zero else "  ·  axis fitted to data"))
+        self._paint_legend(painter, QRectF(plot.left(), plot.bottom() + 32, self.width() - plot.left(), 16), fm)
+        self._row_rects = [(QRectF(0, plot.top() + i * self.ROW, self.width(), self.ROW), r)
+                           for i, r in enumerate(self.rows)]
+
+    def _paint_legend(self, painter, area, fm):
+        """Key to the marks, drawn with the same marks (never colour alone)."""
+        p = theme.current()
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        x, cy = area.left(), area.center().y()
+        accent, fault = p.q("accent"), p.q("fault")
+
+        def text(t):
+            nonlocal x
+            painter.setPen(p.q("text_dim"))
+            painter.drawText(QRectF(x, area.top(), fm.horizontalAdvance(t) + 2, area.height()),
+                             Qt.AlignmentFlag.AlignVCenter, t)
+            x += fm.horizontalAdvance(t) + 16
+
+        painter.setPen(QPen(accent, 1.5))
+        painter.setBrush(accent)
+        painter.drawEllipse(QPointF(x + 5, cy), 4, 4)
+        x += 14
+        text("mean, 3+ runs")
+        painter.setBrush(p.q("surface"))
+        painter.drawEllipse(QPointF(x + 5, cy), 4, 4)
+        x += 14
+        text("fewer than 3 runs")
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawLine(QPointF(x, cy), QPointF(x + 18, cy))
+        painter.drawLine(QPointF(x, cy - 4), QPointF(x, cy + 4))
+        painter.drawLine(QPointF(x + 18, cy - 4), QPointF(x + 18, cy + 4))
+        x += 24
+        text("run range")
+        painter.setPen(QPen(p.q("trace_stock"), 1, Qt.PenStyle.DashLine))
+        painter.drawLine(QPointF(x + 4, cy - 6), QPointF(x + 4, cy + 6))
+        x += 12
+        text("baseline")
+        painter.setPen(QPen(fault, 2))
+        painter.drawLine(QPointF(x + 1, cy - 4), QPointF(x + 9, cy + 4))
+        painter.drawLine(QPointF(x + 1, cy + 4), QPointF(x + 9, cy - 4))
+        x += 14
+        text("driver reset recorded")
+        painter.restore()
+
+    def event(self, ev):
+        from PySide6.QtCore import QEvent
+        from PySide6.QtWidgets import QToolTip
+
+        if ev.type() == QEvent.Type.ToolTip:
+            pos = ev.position() if hasattr(ev, "position") else ev.pos()
+            for rect, row in self._row_rects:
+                if rect.contains(QPointF(pos)):
+                    QToolTip.showText(ev.globalPos(), self.tooltip_for(row), self)
+                    return True
+            QToolTip.hideText()
+            ev.ignore()
+            return True
+        return super().event(ev)
+
+    def tooltip_for(self, row):
+        name, mean, lo, hi, n, badge = row[:6]
+        flag = row[6] if len(row) > 6 else ""
+        base = next((r for r in self.rows if r[0] == self.baseline), None)
+        lines = [name, f"Mean {mean:.1f} {self.unit} over {n} run{'s' if n != 1 else ''}"
+                 + ("" if n >= 3 else " (indicative)"), f"Range {lo:.1f} to {hi:.1f} {self.unit}",
+                 f"Source {badge}"]
+        if base and name != self.baseline and base[1]:
+            lines.append(f"{100 * (mean / base[1] - 1):+.1f} % vs {self.baseline}")
+        if flag:
+            lines.append("Driver reset recorded in at least one hold: not a daily candidate")
+        return "\n".join(lines)

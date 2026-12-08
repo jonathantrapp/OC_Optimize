@@ -109,3 +109,35 @@ def workload_text(workloads, hold=False):
         label = ("External load" if hold else "Idle") if name == "idle" else name
         parts.append(f"{label} {span}")
     return ", ".join(parts)
+
+
+STATUS_ROLE = Qt.ItemDataRole.UserRole + 2
+
+
+class StatusDelegate(QStyledItemDelegate):
+    """Glyph plus text for a status cell (kind in ``STATUS_ROLE``): shape and
+    wording carry the state, colour reinforces it."""
+
+    def paint(self, painter, option, index):
+        from .common import paint_glyph, state_color
+
+        kind = index.data(STATUS_ROLE)
+        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        self.initStyleOption(option, index)
+        option.text = ""
+        style = option.widget.style() if option.widget else None
+        if style is not None:
+            style.drawControl(QStyle.ControlElement.CE_ItemViewItem, option, painter, option.widget)
+        if not kind:
+            return
+        rect = QRectF(option.rect).adjusted(theme.XS + 2, 0, -theme.XS, 0)
+        color = QColor(state_color(kind))
+        paint_glyph(painter, kind, QRectF(rect.x(), rect.center().y() - 6, 12, 12), color)
+        painter.save()
+        painter.setPen(color if kind in ("fail", "warn") else QColor(theme.current().text))
+        painter.drawText(rect.adjusted(17, 0, 0, 0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+        painter.restore()
+
+    def sizeHint(self, option, index):
+        text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
+        return QSize(option.fontMetrics.horizontalAdvance(text) + 17 + 3 * theme.XS + 4, theme.ROW_H)

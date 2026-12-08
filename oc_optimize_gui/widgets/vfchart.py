@@ -144,12 +144,18 @@ class VfChart(QWidget):
         painter.setPen(QPen(p.q("border"), 1))
         painter.drawRect(rect)
 
+        # Provenance band and the key sit top-left: low voltage at high clock
+        # is the one corner a V/F curve never reaches.
+        key_top = rect.top() + 6
         if self.watermark:
-            w = fm.horizontalAdvance(self.watermark) + 16
-            band = QRectF(rect.right() - w - 6, rect.top() + 6, w, 18)
+            w = fm.horizontalAdvance(self.watermark) + 14
+            band = QRectF(rect.left() + 6, key_top, w, fm.height() + 4)
+            painter.fillRect(band, p.q("screen"))
             painter.setPen(QPen(p.q("warn") if "EMULATED" in self.watermark else p.q("text_dim"), 1, Qt.PenStyle.DashLine))
             painter.drawRect(band)
             painter.drawText(band, Qt.AlignmentFlag.AlignCenter, self.watermark)
+            key_top = band.bottom() + 4
+        self._paint_legend(painter, QPointF(rect.left() + 6, key_top), fm)
 
         for mv, text in self.markers:
             if self.x_range[0] <= mv <= self.x_range[1]:
@@ -226,6 +232,34 @@ class VfChart(QWidget):
                 painter.setPen(c)
                 painter.drawText(QRectF(box.left() + 7, box.top() + 4 + i * (fm.height() + 1), width, fm.height()),
                                  Qt.AlignmentFlag.AlignLeft, t)
+
+    def _paint_legend(self, painter, origin, fm):
+        p = theme.current()
+        entries = [(c.name, c.trace, c.dashed) for c in self.curves]
+        if any(c.marks for c in self.curves):
+            entries += [("measured point", None, "measured"), ("interpolated", None, "interpolated")]
+        if not entries:
+            return
+        painter.save()
+        line_h = fm.height() + 2
+        width = max(fm.horizontalAdvance(name) for name, *_ in entries) + 32
+        box = QRectF(origin.x(), origin.y(), width, line_h * len(entries) + 4)
+        painter.fillRect(box, p.q("screen"))
+        for i, (name, trace, style) in enumerate(entries):
+            cy = box.top() + 2 + i * line_h + line_h / 2
+            x = box.left() + 4
+            if trace is not None:
+                painter.setPen(QPen(p.q(trace), 2, Qt.PenStyle.DashLine if style else Qt.PenStyle.SolidLine))
+                painter.drawLine(QPointF(x, cy), QPointF(x + 18, cy))
+            else:
+                color = p.q("trace_clock")
+                painter.setPen(QPen(color, 1.2))
+                painter.setBrush(color if style == "measured" else p.q("surface"))
+                painter.drawRect(QRectF(x + 7, cy - 2, 4, 4))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(p.q("text_dim"))
+            painter.drawText(QRectF(x + 24, cy - line_h / 2, width, line_h), Qt.AlignmentFlag.AlignVCenter, name)
+        painter.restore()
 
     @staticmethod
     def value_at(curve, mv):

@@ -21,6 +21,7 @@ class Series:
     lo: float = 0.0
     hi: float = 100.0
     decimals: int = 0
+    dashed: bool = False  # second trace on a shared axis: line style, not just hue, tells them apart
 
 
 @dataclass
@@ -49,6 +50,8 @@ class TraceChart(QWidget):
         self.buffer, self.series, self.window_s = buffer, list(series), window_s
         self.limits = []
         self.watermark = ""
+        self.empty_text = "No samples yet"
+        self.fit = False  # False: axes include their floors (from zero for clock/power); True: fitted to data
         self.cursor_x = None  # widget x for hover, or None
         self.cursor_index = None  # keyboard cursor (sample index from the end)
         self.title = title
@@ -77,10 +80,20 @@ class TraceChart(QWidget):
         return QRectF(self.PAD_L, self.PAD_T, max(10, self.width() - self.PAD_L - right),
                       max(10, self.height() - self.PAD_T - self.PAD_B))
 
+    def set_fit(self, on):
+        self.fit = bool(on)
+        self.update()
+
     def axis_range(self, axis, samples):
         group = [s for s in self.series if s.axis == axis]
         if not group:
             return None
+        if self.fit:
+            values = [getattr(x, s.key) for s in group for x in samples if getattr(x, s.key, None) is not None]
+            if values:
+                lo, hi = min(values), max(values)
+                pad = max((hi - lo) * 0.08, abs(hi) * 0.01, 1.0)
+                return lo - pad, hi + pad
         lo, hi = min(s.lo for s in group), max(s.hi for s in group)
         for s in group:
             for sample in samples:
@@ -153,8 +166,9 @@ class TraceChart(QWidget):
         painter.drawRect(rect)
 
         if not samples:
-            painter.setPen(p.q("text_faint"))
-            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, "No samples yet")
+            painter.setPen(p.q("text_dim"))
+            painter.drawText(rect.adjusted(24, 0, -24, 0), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+                             self.empty_text)
             self._paint_watermark(painter, rect, fm)
             return
 
@@ -202,11 +216,12 @@ class TraceChart(QWidget):
                 else:
                     path.moveTo(point)
                     started = True
-            painter.setPen(QPen(p.q(s.trace), 1.5))
+            painter.setPen(QPen(p.q(s.trace), 1.5, Qt.PenStyle.DashLine if s.dashed else Qt.PenStyle.SolidLine))
             painter.drawPath(path)
         painter.setClipping(False)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         self._paint_watermark(painter, rect, fm)
+        self._paint_legend(painter, rect, fm)
 
         # Crosshair.
         target = self._cursor_sample(samples, end, rect)
@@ -222,7 +237,7 @@ class TraceChart(QWidget):
             width = max(fm.horizontalAdvance(t) for t in lines) + 14
             height = len(lines) * (fm.height() + 1) + 8
             bx = x + 8 if x + 8 + width < rect.right() else x - 8 - width
-            top = rect.top() + (fm.height() + 16 if self.watermark else 6)
+            top = rect.top() + fm.height() + 16  # below the watermark and legend band
             box = QRectF(bx, top, width, height)
             painter.fillRect(box, p.q("surface_raised"))
             painter.setPen(QPen(p.q("border"), 1))
@@ -257,6 +272,29 @@ class TraceChart(QWidget):
         painter.setPen(QPen(p.q("warn") if "EMULATED" in self.watermark else p.q("text_dim"), 1, Qt.PenStyle.DashLine))
         painter.drawRect(band)
         painter.drawText(band, Qt.AlignmentFlag.AlignCenter, self.watermark)
+        painter.restore()
+
+    def _paint_legend(self, painter, rect, fm):
+        """Series key, top-right inside the plot: a line sample in each
+        series' colour and style, its name, unit and axis side."""
+        p = theme.current()
+        items = [(s, f"{s.label} ({s.unit}{', right' if s.axis == 'right' else ''})") for s in self.series]
+        width = sum(fm.horizontalAdvance(text) + 30 for _s, text in items) + 4
+        x = rect.right() - width - 6
+        box = QRectF(x, rect.top() + 6, width, fm.height() + 4)
+        if box.left() < rect.left() + 120:
+            return  # too narrow: the panel title still names every series
+        painter.save()
+        painter.fillRect(box, p.q("screen"))
+        x += 6
+        for s, text in items:
+            cy = box.center().y()
+            painter.setPen(QPen(p.q(s.trace), 2, Qt.PenStyle.DashLine if s.dashed else Qt.PenStyle.SolidLine))
+            painter.drawLine(QPointF(x, cy), QPointF(x + 16, cy))
+            painter.setPen(p.q("text_dim"))
+            painter.drawText(QRectF(x + 20, box.top(), fm.horizontalAdvance(text) + 4, box.height()),
+                             Qt.AlignmentFlag.AlignVCenter, text)
+            x += fm.horizontalAdvance(text) + 30
         painter.restore()
 
     def _axis_color(self, axis):

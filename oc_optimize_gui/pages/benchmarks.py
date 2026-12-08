@@ -20,10 +20,10 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QDoubleSpin
                                QWidget)
 
 from .. import theme
-from ..services.evidence import WorkloadLabels, classify_hold, collect, hold_config
+from ..services.evidence import CRASH, WorkloadLabels, classify_hold, collect, hold_config
 from ..widgets.bars import CompareBars
 from ..widgets.delegates import ProvenanceDelegate, mode_text
-from ..widgets.common import Panel, button, label
+from ..widgets.common import Panel, button, chart_actions, label, show_error
 from .base import Page
 
 FIELDS = ("date", "benchmark", "configuration", "score", "unit", "board_w", "source", "notes")
@@ -44,6 +44,36 @@ def load_scores(path):
         return rows
 
 
+def normalize_score(row):
+    """User-entered rows: ``board_w`` is the board power LIMIT the run used
+    (the Add result dialog asks for that), not an average draw."""
+    limit = row.get("board_w")
+    try:
+        row["power_limit_w"] = float(limit) if limit not in (None, "") else None
+    except ValueError:
+        row["power_limit_w"] = None
+    row.setdefault("gpu", "")
+    row.setdefault("metric", "score")
+    row["avg_power_w"] = None
+    return row
+
+
+def compatible(rows, gpu=None, limit=None, session=None):
+    """Rows comparable under one scope. ``None`` means "any" for that field.
+    A row that did not record a field cannot be matched against a specific
+    value, so it drops out of a narrowed scope instead of being assumed equal."""
+    out = []
+    for r in rows:
+        if gpu is not None and (r.get("gpu") or "") != gpu:
+            continue
+        if limit is not None and (r.get("power_limit_w") is None or abs(r["power_limit_w"] - limit) > 0.5):
+            continue
+        if session is not None and r.get("date") != session:
+            continue
+        out.append(r)
+    return out
+
+
 def save_score(path, row):
     path = Path(path)
     new = not path.is_file()
@@ -56,6 +86,14 @@ def save_score(path, row):
 
 
 UNLABELLED = "Hold: workload not recorded"
+TABLE = ["Src", "Date", "Workload", "Configuration", "Result", "Limit W", "Avg W", "GPU", "Notes"]
+RESULT, LIMIT, AVG, GPU_COL = 4, 5, 6, 7
+
+
+def _gpu_text(uuid, here):
+    if not uuid:
+        return "not recorded"
+    return "this GPU" if uuid == here else uuid[:12] + "…"
 
 
 def hold_rows(reader, labels=None, load_w=120):
@@ -79,9 +117,12 @@ def hold_rows(reader, labels=None, load_w=120):
             continue
         workload = labels.get(t.id) if labels else None
         meaning = classify_hold(t.outcome, t.fault)
+        limits = [s.get("power_limit_w") for s in record.get("samples") or [] if s.get("power_limit_w")]
+        limit = statistics.median(limits) if limits else record.get("factory_limit_w")
         rows.append({"date": t.created[:10], "benchmark": f"Hold: {workload}" if workload else UNLABELLED,
-                     "configuration": config, "score": statistics.fmean(clocks), "unit": "MHz",
-                     "board_w": statistics.fmean(s.get("power_draw_w") for s in samples),
+                     "configuration": config, "score": statistics.fmean(clocks), "unit": "MHz", "metric": "clock",
+                     "avg_power_w": statistics.fmean(s.get("power_draw_w") for s in samples),
+                     "power_limit_w": float(limit) if limit else None, "gpu": (t.gpu or "").casefold(),
                      "source": t.provenance.badge, "trial_id": t.id, "meaning": meaning,
                      "notes": f"{t.outcome}, {len(samples)} loaded samples, {t.duration_s or 0:.0f} s",
                      # Only a hold that passed is a result. A hold that ended
@@ -142,14 +183,31 @@ class BenchmarksPage(Page):
         self.add_header_widget(button("Add result…", self._add))
         self.add_header_widget(button("Import CSV…", self._import))
         bar = self.toolbar()
-        for text, w in (("Benchmark", self.bench), ("Baseline", self.baseline), ("Journal holds", self.journal)):
+        for text, w in (("Workload", self.bench), ("Baseline", self.baseline), ("Journal holds", self.journal)):
             bar.addWidget(label(text, obj="Dim"))
             bar.addWidget(w)
         bar.addStretch(1)
+        # Compare like with like: one GPU, one power limit, one session by
+        # default. "All" is allowed but the caveat then says what is mixed.
+        scope = self.toolbar()
+        self.scope_gpu, self.scope_limit, self.scope_session = QComboBox(), QComboBox(), QComboBox()
+        for text, w, name in (("GPU", self.scope_gpu, "GPU scope"), ("Power limit", self.scope_limit,
+                                                                     "Power limit scope"),
+                              ("Session", self.scope_session, "Session scope")):
+            w.setAccessibleName(name)
+            w.setMinimumWidth(150)
+            scope.addWidget(label(text, obj="Dim"))
+            scope.addWidget(w)
+            w.currentIndexChanged.connect(self._draw)
+        scope.addStretch(1)
 
         split = self.split = QSplitter(Qt.Orientation.Vertical)
         chart_panel = self.chart_panel = Panel(self.CHART_TITLE).set_flush()
         self.bars = CompareBars()
+        chart_actions(chart_panel, chart_panel, "benchmarks", lambda: f"{self.bench.currentText()} · "
+                      f"{self.scope_gpu.currentText()} · {self.scope_limit.currentText()} · "
+                      f"{self.scope_session.currentText()}", fit_text="Axis from zero",
+                      fit=lambda on: (setattr(self.bars, "from_zero", on), self.bars.update()))
         chart_panel.add(self.bars, 1)
         self.caveat = label("", "caption", "Caption")
         self.caveat.setWordWrap(True)
@@ -159,8 +217,8 @@ class BenchmarksPage(Page):
         table_panel = Panel("Results").set_flush()
         self.label_btn = table_panel.add_action(button(
             "Set workload…", self._label, tip="Name the game or benchmark that ran during the selected holds"))
-        self.model = QStandardItemModel(0, 7)
-        self.model.setHorizontalHeaderLabels(["Src", "Date", "Benchmark", "Configuration", "Score", "Power (W)", "Notes"])
+        self.model = QStandardItemModel(0, len(TABLE))
+        self.model.setHorizontalHeaderLabels(TABLE)
         self.table = QTableView()
         self.table.setModel(self.model)
         self.table.setItemDelegateForColumn(0, ProvenanceDelegate(self.table))
@@ -170,7 +228,7 @@ class BenchmarksPage(Page):
         self.table.verticalHeader().setDefaultSectionSize(theme.ROW_H)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(len(TABLE) - 1, QHeaderView.ResizeMode.Stretch)
         self.table.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.table.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
@@ -197,8 +255,9 @@ class BenchmarksPage(Page):
             self.evidence = collect([reader])
         except Exception as exc:
             holds = []
-            QMessageBox.warning(self, "Journal unreadable", str(exc))
-        self.rows = load_scores(self.path) + holds
+            show_error(self, "Journal unreadable", "Benchmark holds could not be read from this journal.", exc,
+                       "Wait for any running job to finish, then choose the journal again.")
+        self.rows = [normalize_score(r) for r in load_scores(self.path)] + holds
         self.loaded = True
         names = sorted({r["benchmark"] for r in self.rows})
         current = self.bench.currentText()
@@ -209,21 +268,42 @@ class BenchmarksPage(Page):
             self.bench.setCurrentText(current)
         self.bench.blockSignals(False)
         self.model.removeRows(0, self.model.rowCount())
+        here = self._here()
         for r in sorted(self.rows, key=lambda r: r["date"], reverse=True):
-            cells = [r["source"], r["date"], r["benchmark"], r["configuration"], f"{r['score']:.1f} {r.get('unit', '')}",
-                     f"{float(r['board_w']):.1f}" if r.get("board_w") not in ("", None) else "—", r.get("notes", "")]
+            fmt = lambda v: f"{float(v):.0f}" if v not in ("", None) else "—"  # noqa: E731
+            cells = [r["source"], r["date"], r["benchmark"], r["configuration"],
+                     f"{r['score']:.1f} {r.get('unit', '')}", fmt(r.get("power_limit_w")), fmt(r.get("avg_power_w")),
+                     _gpu_text(r.get("gpu"), here), r.get("notes", "")]
             items = [QStandardItem(str(c)) for c in cells]
             items[0].setData(r.get("trial_id"), Qt.ItemDataRole.UserRole)
+            items[GPU_COL].setToolTip(r.get("gpu") or "The result did not record its GPU")
+            items[RESULT].setToolTip("Average core clock under load: a clock, not a performance score"
+                                     if r.get("metric") == "clock" else "Score as entered")
             if not r.get("valid", True):
                 for item in items:
-                    item.setForeground(theme.current().q("text_faint"))
+                    item.setForeground(theme.current().q("text_dim"))
                     item.setToolTip("Not a result: the run did not pass, so it is excluded from the comparison")
-            for i in (4, 5):
+                items[-1].setForeground(theme.current().q("fault" if r.get("meaning") == CRASH else "warn"))
+            for i in (RESULT, LIMIT, AVG):
                 items[i].setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 items[i].setFont(theme.font("value"))
             self.model.appendRow(items)
         self._fit_columns()
         self._draw()
+
+    def _here(self):
+        return (getattr(self.session.device, "uuid", "") or "").casefold()
+
+    def _fill_scope(self, box, values, all_text, default, render):
+        current = box.currentData()
+        box.blockSignals(True)
+        box.clear()
+        for v in values:
+            box.addItem(render(v), v)
+        box.addItem(all_text, "__all__")
+        want = current if current is not None and box.findData(current) >= 0 else default
+        box.setCurrentIndex(max(0, box.findData(want)))
+        box.blockSignals(False)
 
     def _fit_split(self):
         """Give the comparison only the height its rows need; the results
@@ -243,8 +323,8 @@ class BenchmarksPage(Page):
 
         header = self.table.horizontalHeader()
         body, mono = self.table.fontMetrics(), QFontMetrics(theme.font("value"))
-        for col in range(6):
-            fm = mono if col in (4, 5) else body
+        for col in range(len(TABLE) - 1):
+            fm = mono if col in (RESULT, LIMIT, AVG) else body
             texts = [self.model.headerData(col, Qt.Orientation.Horizontal) or ""]
             texts += [self.model.item(r, col).text() for r in range(min(self.model.rowCount(), 500))]
             width = max(fm.horizontalAdvance(t) for t in texts) + 3 * theme.SM
@@ -253,8 +333,28 @@ class BenchmarksPage(Page):
     def _draw(self, *_):
         bench = self.bench.currentText()
         every = [r for r in self.rows if r["benchmark"] == bench]
-        rows = [r for r in every if r.get("valid", True)]
-        excluded = len(every) - len(rows)
+        here = self._here()
+        # Scope choices come from the rows of this workload; the default is
+        # the narrowest scope that still compares the most configurations.
+        gpus = sorted({r.get("gpu") or "" for r in every}, key=lambda g: (g != here, g))
+        gpu_default = max(gpus, key=lambda g: (g == here, sum(r.get("gpu", "") == g for r in every)), default=None)
+        self._fill_scope(self.scope_gpu, gpus, "All GPUs (mixed)", gpu_default, lambda g: _gpu_text(g, here))
+        gpu = self.scope_gpu.currentData()
+        pool = compatible(every, gpu=None if gpu in (None, "__all__") else gpu)
+        limits = sorted({r["power_limit_w"] for r in pool if r.get("power_limit_w") is not None})
+        lim_default = max(limits, key=lambda v: sum(r.get("power_limit_w") == v for r in pool), default="__all__")
+        self._fill_scope(self.scope_limit, limits, "All limits (mixed)", lim_default, lambda v: f"{v:.0f} W")
+        limit = self.scope_limit.currentData()
+        pool = compatible(pool, limit=None if limit in (None, "__all__") else limit)
+        sessions = sorted({r["date"] for r in pool}, reverse=True)
+        ses_default = max(sessions, key=lambda d: (len({r["configuration"] for r in pool if r["date"] == d and
+                                                        r.get("valid", True)}), d), default="__all__")
+        self._fill_scope(self.scope_session, sessions, "All sessions (indicative)", ses_default, lambda d: d)
+        session = self.scope_session.currentData()
+        scoped = compatible(pool, session=None if session in (None, "__all__") else session)
+        rows = [r for r in scoped if r.get("valid", True)]
+        excluded = len(scoped) - len(rows)
+        out_of_scope = len(every) - len(scoped)
         groups = {}
         for r in rows:
             groups.setdefault(r["configuration"], []).append(r)
@@ -277,18 +377,39 @@ class BenchmarksPage(Page):
         # stable one, however fast its passing runs were.
         out.sort(key=lambda r: (bool(r[6]), -r[1]))
         unit = rows[0].get("unit", "") if rows else ""
+        clock = bool(rows) and all(r.get("metric") == "clock" for r in rows)
         self.bars.set_rows(out, self.baseline.currentText(), unit)
+        self.bars.metric_label = "Average core clock under load" if clock else (f"Score ({unit})" if unit else "Score")
+        self.chart_panel.set_title(("Sustained clock under load" if clock else "Score")
+                                   + ": mean, run range, change vs baseline")
         QTimer.singleShot(0, self._fit_split)
         notes = []
+        if clock:
+            notes.append("Metric: average core clock while the board drew real load. A higher clock is not the same "
+                         "as more frames or a higher score; add a benchmark result to compare performance.")
         if bench == UNLABELLED:
             notes.append("These holds have no workload label, so they may mix different games and benchmarks. "
                          "Select holds below and use Set workload to compare like with like.")
+        mixed = []
+        if gpu == "__all__" and len(gpus) > 1:
+            mixed.append(f"{len(gpus)} GPUs")
+        if limit == "__all__" and len(limits) > 1:
+            mixed.append(f"{len(limits)} power limits")
+        if session == "__all__" and len(sessions) > 1:
+            mixed.append(f"{len(sessions)} sessions")
+        if mixed:
+            notes.append("Mixed scope (" + ", ".join(mixed) + "): differences may come from the setup or the day, "
+                         "not the configuration. Treat as indicative.")
         unstable = [r[0] for r in out if r[6]]
         if unstable:
             notes.append("Hatched: driver reset recorded in at least one hold (" + ", ".join(unstable)
                          + "). Their passing runs are shown, ranked last.")
         if excluded:
-            notes.append(f"{excluded} run(s) that did not pass are listed below but excluded from the averages.")
+            notes.append(f"{excluded} run(s) in this scope did not pass; they are listed below but excluded from "
+                         "the averages.")
+        if out_of_scope:
+            notes.append(f"{out_of_scope} run(s) of this workload are outside the selected GPU, power limit or "
+                         "session.")
         self.caveat.setText(" ".join(notes))
         self.caveat.setVisible(bool(notes))
 

@@ -129,6 +129,50 @@ def fits_curve(entry, stock, tolerance_mhz=30):
     return statistics.median(abs(here[round(mv, 1)] - mhz) for mv, mhz in own) <= tolerance_mhz
 
 
+# Standing of a profile on this GPU, from the most to the least usable. The
+# three questions are kept apart: is the file valid (schema), does it apply
+# to this card (hardware), and what does the journal say (stability).
+DAILY, UNTESTED, DRAFT, REFERENCE, INVALID, REVOKED, UNSTABLE = range(7)
+STANDING = {
+    DAILY: ("pass", "Daily candidate"),
+    UNTESTED: ("pending", "Not yet tested"),
+    DRAFT: ("pending", "Draft (no evidence)"),
+    REFERENCE: ("pending", "Reference only"),
+    INVALID: ("fail", "Invalid file"),
+    REVOKED: ("fail", "Revoked"),
+    UNSTABLE: ("fail", "Unstable"),
+}
+
+
+def standing(entry, evidence=None, applies=True):
+    """(rank, kind, label, reason). Unstable and revoked always outrank a
+    daily-candidate tier: a recorded driver reset or a failed validation is
+    never shown as a recommendation, whatever the file's tier says."""
+    if not entry.valid:
+        return INVALID, *STANDING[INVALID], f"Schema check failed: {entry.problems}"
+    if evidence is not None and evidence.verdict == "unstable":
+        return UNSTABLE, *STANDING[UNSTABLE], evidence.summary()
+    revoked = [r for r in entry.data.get("revoked") or [] if isinstance(r, dict)]
+    if revoked and entry.tier != "daily-candidate":
+        last = revoked[-1]
+        return (REVOKED, *STANDING[REVOKED],
+                f"Daily candidate revoked {str(last.get('at', ''))[:10]}: validation {last.get('outcome', 'failed')}"
+                + (f" ({last['fault']})" if last.get("fault") else ""))
+    last = entry.last_validation or {}
+    if last and last.get("outcome") != "passed":
+        return (REVOKED, "fail", "Failed validation",
+                f"Last validation {last.get('outcome')} on {str(last.get('at', ''))[:10]}"
+                + (f" ({last['fault']})" if last.get("fault") else ""))
+    if not applies:
+        return REFERENCE, *STANDING[REFERENCE], "Made on a different GPU; its curve does not apply to this card"
+    if entry.tier == "draft" or entry.data.get("mode") == "DRAFT":
+        return DRAFT, *STANDING[DRAFT], "Hand-edited draft: the backend refuses to validate it"
+    if entry.tier == "daily-candidate":
+        return DAILY, *STANDING[DAILY], ("Passed the full-length validation plan on "
+                                         f"{str(last.get('at', ''))[:10]}; evidence under those tests only")
+    return UNTESTED, *STANDING[UNTESTED], "No full-length validation pass recorded"
+
+
 def export_draft(points, stock, out_dir, name, uuid, step_mhz=15):
     """Write a curve draft (JSON + NVOC CSV). ``mode: DRAFT`` makes the
     backend refuse it for validation: a hand-edited curve has no evidence."""

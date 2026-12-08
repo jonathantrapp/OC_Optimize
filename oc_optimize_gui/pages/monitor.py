@@ -6,7 +6,7 @@ from PySide6.QtWidgets import QComboBox, QGridLayout, QHBoxLayout, QSplitter, QV
 from .. import theme
 from ..services.device import PRESETS, SCENARIOS
 from ..widgets.chart import Limit, Series, TraceChart
-from ..widgets.common import Panel, Readout, Sheet, label
+from ..widgets.common import Panel, Readout, Sheet, chart_actions, label
 from .base import Page
 
 WINDOWS = (("60 s", 60), ("5 min", 300), ("15 min", 900))
@@ -70,12 +70,15 @@ class MonitorPage(Page):
         self.chart_power = TraceChart(s.buffer, [
             Series("power_w", "Power", "W", "trace_power", "left", 0, sc["power_w"], 1),
             Series("core_c", "Core", "°C", "trace_temp", "right", 20, 100, 1),
-            Series("hotspot_c", "Hotspot", "°C", "trace_hotspot", "right", 20, 100, 1),
+            Series("hotspot_c", "Hotspot", "°C", "trace_hotspot", "right", 20, 100, 1, dashed=True),
         ], title="Power and temperature")
         for chart, name in ((self.chart_clock, "Clock (MHz) · voltage (mV)"),
                             (self.chart_power, "Board power (W) · core and hotspot (°C)")):
             chart.set_watermark(watermark)
+            chart.empty_text = "Waiting for the first telemetry sample from the GPU."
             panel = Panel(name).set_flush()
+            chart_actions(panel, chart, "monitor", lambda c=chart: f"{c.title} · {s.provenance.watermark or 'measured'}"
+                          f" · {s.gpu_name()}", fit=chart.set_fit)
             panel.add(chart, 1)
             col.addWidget(panel, 1)
         split.addWidget(charts)

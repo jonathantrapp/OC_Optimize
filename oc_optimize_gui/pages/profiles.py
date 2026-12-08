@@ -17,17 +17,21 @@ from PySide6.QtWidgets import (QFileDialog, QHeaderView, QMessageBox, QPlainText
 from .. import theme
 from ..services.commands import Commands
 from ..services.evidence import collect
-from ..services.profiles import discover, fits_curve
-from ..widgets.delegates import ProvenanceDelegate, mode_text
-from ..widgets.common import Panel, Sheet, button, label
+from ..services.profiles import discover, fits_curve, standing
+from ..widgets.delegates import STATUS_ROLE, ProvenanceDelegate, StatusDelegate, mode_text
+from ..widgets.common import FitScrollArea, Panel, Sheet, button, chart_actions, label
 from ..widgets.jobs import confirm_and_run
 from ..widgets.vfchart import Curve, VfChart
 from .base import Page
 
 
-COLUMNS = ["Src", "Name", "Tier", "Cap MHz", "Cap mV", "Margin", "Mem", "Stability (holds)", "Schema"]
-NUMERIC_COLS = (3, 4, 5, 6)
-STABILITY, SCHEMA = 7, 8
+# Name is never elided: "-m30" and "-m45" are the distinguishing part. Tier,
+# margin and schema detail live in the side sheet so stability evidence fits
+# without horizontal scrolling.
+COLUMNS = ["Src", "Name", "Standing", "Cap MHz@mV", "Mem", "Stability evidence"]
+NAME, STANDING_COL, CAP, MEM, STABILITY = 1, 2, 3, 4, 5
+NUMERIC_COLS = (CAP, MEM)
+SORT_ROLE = Qt.ItemDataRole.UserRole + 3
 
 
 class ProfilesPage(Page):
@@ -46,18 +50,26 @@ class ProfilesPage(Page):
         self.table = QTableView()
         self.table.setModel(self.model)
         self.table.setItemDelegateForColumn(0, ProvenanceDelegate(self.table))
+        self.table.setItemDelegateForColumn(STANDING_COL, StatusDelegate(self.table))
+        self.model.setSortRole(SORT_ROLE)
         self.table.setSortingEnabled(True)
+        self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.table.setWordWrap(True)
+        self.table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QTableView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableView.SelectionMode.SingleSelection)
         self.table.verticalHeader().hide()
         self.table.verticalHeader().setDefaultSectionSize(theme.ROW_H)
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(STABILITY, QHeaderView.ResizeMode.Stretch)
+        header.setMinimumSectionSize(40)
         self.table.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
         self.table.setAccessibleName("Profiles")
         self.table.selectionModel().selectionChanged.connect(self._selected)
         list_panel.add(self.table, 1)
+        self.table.viewport().installEventFilter(self)
         self.folders = label("", "caption", "Caption")
         self.folders.setContentsMargins(theme.SM, theme.XS, theme.SM, theme.XS)
         self.folders.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -65,14 +77,22 @@ class ProfilesPage(Page):
         split.addWidget(list_panel)
 
         right = QWidget()
+        right.setMinimumWidth(360)
         col = QVBoxLayout(right)
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(theme.XS)
         detail = Panel("Details")
-        self.detail = Sheet([("name", "Name"), ("tier", "Tier"), ("mode", "Evidence mode"), ("cap", "Cap"),
-                             ("margin", "Margin", "MHz"), ("memory", "Memory offset", "MHz"), ("gpu", "For GPU"),
-                             ("created", "Created"), ("validation", "Backend validation"), ("holds", "Stability"),
-                             ("schema", "Schema check"), ("file", "File")], label_width=120)
+        self.standing = label("", obj="StandingNote")
+        self.standing.setWordWrap(True)
+        detail.add(self.standing)
+        self.detail = Sheet([("#file", "Profile file"), ("name", "Name"), ("file", "File"), ("created", "Created"),
+                             ("schema", "Schema check"), ("tier", "Tier"),
+                             ("#hw", "Hardware"), ("gpu", "Source GPU"), ("applies", "On this GPU"),
+                             ("cap", "Cap"), ("margin", "Margin", "MHz"), ("memory", "Memory offset", "MHz"),
+                             ("#ev", "Stability evidence"), ("mode", "Evidence mode"),
+                             ("validation", "Backend validation"), ("holds", "Journal holds"),
+                             ("revoked", "Revocations")], label_width=120,
+                            wrap=("applies", "holds", "revoked", "schema"))
         detail.add(self.detail)
         self.validate_btn = detail.add_action(button("Validate…", self._validate, tip="Run hardware-validate-profile"))
         self.export_btn = detail.add_action(button("Export NVOC CSV…", self._export))
@@ -80,6 +100,8 @@ class ProfilesPage(Page):
         col.addWidget(detail)
         curve = Panel("Curve vs stock").set_flush()
         self.chart = VfChart()
+        chart_actions(curve, self.chart, "profile-curve", lambda: f"Profile curve vs stock · "
+                      f"{getattr(self._current(), 'name', '')} · {session.gpu_name()}")
         top = session.scales()["max_mv"]
         self.chart.set_x_range(top - 400, top)
         self.chart.setMinimumHeight(200)
@@ -88,10 +110,14 @@ class ProfilesPage(Page):
         self.problems = QPlainTextEdit()
         self.problems.setReadOnly(True)
         self.problems.setMaximumHeight(70)
-        self.problems.setPlaceholderText("Schema check messages from the backend")
+        self.problems.setAccessibleName("Schema check messages")
+        self.problems.hide()  # shown only for an invalid file
         col.addWidget(self.problems)
-        split.addWidget(right)
-        split.setSizes([700, 520])
+        self.chart.setMinimumHeight(170)
+        split.addWidget(FitScrollArea(right))
+        split.setStretchFactor(0, 1)
+        split.setStretchFactor(1, 0)
+        split.setSizes([800, 440])
         self.body.addWidget(split, 1)
         self.entries = []
         self.loaded = False
@@ -99,6 +125,17 @@ class ProfilesPage(Page):
     def activated(self):
         if not self.loaded:
             self.reload()
+
+    def eventFilter(self, obj, event):
+        """Narrow tables drop Cap and Mem (both are in the detail sheet) so
+        names and stability evidence stay readable without scrolling."""
+        from PySide6.QtCore import QEvent
+
+        if obj is self.table.viewport() and event.type() == QEvent.Type.Resize:
+            narrow = event.size().width() < 640
+            for col in (CAP, MEM):
+                self.table.setColumnHidden(col, narrow)
+        return super().eventFilter(obj, event)
 
     def _dirs(self):
         return [self.session.work / "out" / "profiles", *self.session.profile_dirs]
@@ -113,38 +150,55 @@ class ProfilesPage(Page):
         same_model = bool(cap and cap.level == "validated")
         here = (getattr(self.session.device, "uuid", "") or "").casefold()
         self.matches = {}
+        self.standings = {}
         for row, e in enumerate(self.entries):
             d = e.data
             ev = self.evidence.get(e.name)
             mine = (d.get("uuid") or "").casefold() == here
             match = mine or (same_model and fits_curve(e, stock))
             self.matches[e.name] = (mine, match)
-            num = lambda v, f="{:g}": f.format(v) if isinstance(v, (int, float)) else "—"  # noqa: E731
-            cells = [e.provenance.badge, e.name, e.tier, num(d.get("cap_mhz"), "{:.0f}"), num(d.get("cap_mv")),
-                     num(d.get("margin_mhz")), f"{d['memory_offset_mhz']:+}" if d.get("memory_offset_mhz") else "0",
-                     ev.short() if ev else "—", "ok" if e.valid else "invalid"]
+            rank, kind, text, reason = standing(e, ev, match)
+            self.standings[e.name] = (rank, kind, text, reason)
+            cap_mhz, cap_mv = d.get("cap_mhz"), d.get("cap_mv")
+            cap_text = (f"{cap_mhz:.0f} @ {cap_mv:g}" if isinstance(cap_mhz, (int, float))
+                        and isinstance(cap_mv, (int, float)) else "—")
+            mem = d.get("memory_offset_mhz")
+            cells = [e.provenance.badge, e.name, text, cap_text, f"{mem:+}" if mem else "0",
+                     ev.short() if ev else "No holds recorded"]
             items = [QStandardItem(c) for c in cells]
             items[0].setData(row, Qt.ItemDataRole.UserRole)
+            sort_keys = [e.provenance.badge, e.name.casefold(), (rank, e.name.casefold()),
+                         float(cap_mhz) if isinstance(cap_mhz, (int, float)) else -1.0,
+                         float(mem or 0), (ev.short() if ev else "~")]
+            for item, key in zip(items, sort_keys):
+                item.setData(str(key) if not isinstance(key, (int, float)) else key, SORT_ROLE)
+            items[STANDING_COL].setData(f"{rank:02d}{e.name.casefold()}", SORT_ROLE)
+            items[STANDING_COL].setData(kind, STATUS_ROLE)
+            items[STANDING_COL].setToolTip(reason)
             for col in NUMERIC_COLS:
                 items[col].setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 items[col].setFont(theme.font("value"))
-            if not e.valid:
-                items[SCHEMA].setForeground(p.q("fault"))
             if ev is not None:
                 color = {"fail": "fault", "pass": "ok", "warn": "warn"}.get(ev.kind)
                 if color:
                     items[STABILITY].setForeground(p.q(color))
                 items[STABILITY].setToolTip(ev.summary())
-                if ev.verdict == "unstable":
-                    items[1].setToolTip(f"{e.name}: {ev.summary()}")
+            else:
+                items[STABILITY].setForeground(p.q("text_dim"))
+            items[NAME].setToolTip(f"{e.name}: {text}. {reason}")
             if not match:
-                for item in items[1:STABILITY]:
-                    item.setForeground(p.q("text_faint"))
-                items[1].setToolTip(f"{e.name}: made on another GPU model; shown for reference only")
+                for item in items[NAME:STABILITY]:
+                    if item is not items[STANDING_COL]:
+                        item.setForeground(p.q("text_dim"))
             self.model.appendRow(items)
+        self.table.sortByColumn(STANDING_COL, Qt.SortOrder.AscendingOrder)
         dirs = [str(d) for d in self._dirs() if Path(d).is_dir()]
-        self.folders.setText("Profile folders:\n" + "\n".join(dirs) if dirs else "No profile folders yet. "
-                             "Characterization writes profiles to the GUI data folder.")
+        if not self.entries:
+            self.folders.setText("No profiles found. Optimize → Find your card's limits writes candidate profiles "
+                                 "to the GUI data folder; Add folder… reads profiles saved elsewhere."
+                                 + ("\nSearched:\n" + "\n".join(dirs) if dirs else ""))
+        else:
+            self.folders.setText("Profile folders:\n" + "\n".join(dirs))
         self.loaded = True
         if self.entries:
             self.table.selectRow(0)
@@ -170,28 +224,40 @@ class ProfilesPage(Page):
             return
         s = e.summary()
         p = theme.current()
-        for key in ("name", "tier", "mode", "cap", "margin", "memory", "gpu", "created", "validation"):
+        rank, kind, text, reason = self.standings.get(e.name, (None, "pending", "", ""))
+        color = {"fail": p.fault, "pass": p.ok}.get(kind, p.text)
+        self.standing.setText(f"<b>{text}</b> · {reason}")
+        self.standing.setStyleSheet(f"color: {color};")
+        for key in ("name", "tier", "cap", "margin", "memory", "created", "validation"):
             self.detail.set(key, s.get(key))
         self.detail.set("mode", mode_text(s.get("mode")))
         self.detail.values["mode"].setToolTip(str(s.get("mode") or ""))
         uuid = (e.data.get("uuid") or "")
         here = getattr(self.session.device, "uuid", "") or ""
         mine, match = self.matches.get(e.name, (False, False))
+        self.detail.set("gpu", ("This card" if mine else "Another card") + f" · {uuid[:12]}…" if uuid else "Not recorded",
+                        p.text if mine else p.text_dim)
+        self.detail.values["gpu"].setToolTip(f"Profile UUID {uuid}\nThis GPU {here}")
         if mine:
-            self.detail.set("gpu", f"This GPU ({uuid[:13]}…)", p.ok)
+            self.detail.set("applies", "Yes: made on this card", p.ok)
         elif match:
-            self.detail.set("gpu", f"Same model, another card ({uuid[:13]}…)", p.text_dim)
-        elif uuid:
-            self.detail.set("gpu", f"Another GPU model ({uuid[:13]}…): reference only", p.warn)
-        self.detail.values["gpu"].setToolTip(uuid)
+            self.detail.set("applies", "Same model (stock V/F table matches); not tested on this card", p.text)
+        else:
+            self.detail.set("applies", "No: its stock V/F table differs from this card's. Reference only", p.warn)
         ev = self.evidence.get(e.name)
-        color = {"fail": p.fault, "pass": p.ok, "warn": p.warn}.get(ev.kind) if ev else None
-        self.detail.set("holds", ev.summary() if ev else "No holds recorded", color)
-        self.detail.values["holds"].setWordWrap(True)
-        self.detail.set("schema", "ok" if e.valid else "invalid", p.ok if e.valid else p.fault)
+        ecolor = {"fail": p.fault, "pass": p.ok, "warn": p.warn}.get(ev.kind) if ev else None
+        self.detail.set("holds", ev.summary() if ev else "No holds recorded", ecolor)
+        self.detail.values["holds"].setToolTip(ev.summary() if ev else "")
+        revoked = [r for r in e.data.get("revoked") or [] if isinstance(r, dict)]
+        self.detail.set("revoked", "; ".join(f"{str(r.get('at', ''))[:10]} {r.get('outcome', '')}" for r in revoked)
+                        if revoked else "None", p.fault if revoked else p.text_dim)
+        self.detail.set("schema", "Valid (backend check_profile)" if e.valid else "Invalid: " + e.problems,
+                        p.ok if e.valid else p.fault)
+        self.detail.values["schema"].setToolTip(e.problems or "Backend check_profile: no problems")
         self.detail.set("file", e.path.name)
         self.detail.values["file"].setToolTip(str(e.path))
-        self.problems.setPlainText(e.problems or "Backend check_profile: no problems.")
+        self.problems.setPlainText(e.problems)
+        self.problems.setVisible(not e.valid)
         self.chart.set_curves([Curve("Stock", e.stock_points, "trace_stock", dashed=True),
                                Curve(e.name, e.points, "trace_clock", marks=e.marks())])
         cap = e.data.get("cap_mv")

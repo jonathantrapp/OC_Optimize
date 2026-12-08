@@ -94,7 +94,11 @@ class ConfigEvidence:
 
     @property
     def kind(self):
-        """Status kind for colour and glyph (theme / StatusChip vocabulary)."""
+        """Status kind for colour and glyph (theme / StatusChip vocabulary).
+        Green only when every hold passed: a mix of passes and stops is
+        evidence worth reading, not a clean result."""
+        if self.verdict == "stable" and self.counts[PASS] < len(self.holds):
+            return "warn"
         return {"unstable": "fail", "stable": "pass", "envelope": "warn", "inconclusive": "warn"}.get(self.verdict,
                                                                                                        "none")
 
@@ -118,8 +122,13 @@ class ConfigEvidence:
         if not n:
             return "—"
         if c[CRASH]:
-            return f"unstable ({c[CRASH]}/{n} reset)"
-        return f"{c[PASS]}/{n} passed"
+            return f"Driver reset in {c[CRASH]} of {n} hold{'s' if n > 1 else ''}"
+        text = f"{c[PASS]} of {n} hold{'s' if n > 1 else ''} passed"
+        if c[ENVELOPE]:
+            text += f", {c[ENVELOPE]} hit envelope"
+        if c[INCONCLUSIVE]:
+            text += f", {c[INCONCLUSIVE]} inconclusive"
+        return text
 
 
 def collect(readers):

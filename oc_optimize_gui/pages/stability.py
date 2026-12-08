@@ -19,7 +19,7 @@ from .. import theme
 from ..services.commands import Commands
 from ..services.profiles import discover
 from ..widgets.chart import Series, TraceChart
-from ..widgets.common import Panel, Sheet, StatusChip, button, label
+from ..widgets.common import Panel, Sheet, StatusChip, button, chart_actions, label
 from ..widgets.jobs import JobConsole, confirm_and_run
 from .base import Page
 
@@ -156,12 +156,16 @@ class StabilityPage(Page):
         rcol.setContentsMargins(0, 0, 0, 0)
         rcol.setSpacing(theme.XS)
         live = Panel("Live (clock · power)").set_flush()
+        self.live_panel = live
         sc = session.scales()
         self.chart = TraceChart(session.buffer, [
             Series("clock_mhz", "Clock", "MHz", "trace_clock", "left", 0, sc["clock_mhz"]),
             Series("power_w", "Power", "W", "trace_power", "right", 0, sc["power_w"], 1),
         ], window_s=300, title="Stability live telemetry")
         self.chart.set_watermark(session.provenance.watermark)
+        self.chart.empty_text = "Waiting for telemetry. Clock and power are plotted here during a stability hold."
+        chart_actions(live, self.chart, "stability", lambda: f"Stability live telemetry · "
+                      f"{session.provenance.watermark or 'measured'} · {session.gpu_name()}", fit=self.chart.set_fit)
         self.chart.setMinimumHeight(180)
         live.add(self.chart, 1)
         rcol.addWidget(live, 2)
@@ -344,8 +348,9 @@ class StabilityPage(Page):
         resets = s["resets"]
         p = theme.current()
         if resets is None:
-            self.summary.set("resets", "not checked (simulated)" if self.session.simulated else
-                             f"unavailable: {self.recorder.event_error}", p.warn)
+            self.summary.set("resets", "Not checked (simulated)" if self.session.simulated else
+                             "Not checked: the Windows event log could not be read", p.warn)
+            self.summary.values["resets"].setToolTip(str(self.recorder.event_error or ""))
         else:
             self.summary.set("resets", resets, p.fault if resets else p.ok)
         if final:

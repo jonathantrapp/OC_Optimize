@@ -69,6 +69,10 @@ class Session:
     def job_gpu(self):
         return EMULATED_GPU if self.simulated else self.device.uuid
 
+    def gpu_name(self):
+        cap = self.capability
+        return (cap.name if cap and cap.name else None) or (getattr(self.device, "info", None) or {}).get("name") or "GPU"
+
     def scales(self):
         """Chart ranges for *this* GPU: from its stock V/F table, power limit
         and safety envelope rather than numbers of one particular card.

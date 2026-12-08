@@ -9,7 +9,7 @@ from .. import theme
 from ..services.device import DeviceError
 from ..services.evidence import collect
 from ..services.profiles import discover, export_draft, fits_curve
-from ..widgets.common import Panel, Sheet, button, label
+from ..widgets.common import Panel, Sheet, button, chart_actions, label, show_error
 from ..widgets.vfchart import MAX_STEP_MHZ, Curve, VfChart
 from .base import Page
 
@@ -78,6 +78,7 @@ class CurvePage(Page):
         self.undo_btn = left.add_action(button("Undo", self.undo.undo, tip="Ctrl+Z"))
         self.redo_btn = left.add_action(button("Redo", self.undo.redo, tip="Ctrl+Y"))
         self.export_btn = left.add_action(button("Export draft…", self._export, tip="Write the draft as JSON + NVOC CSV"))
+        chart_actions(left, self.chart, "vf-curve", lambda: f"V/F curve · {session.provenance.watermark or 'measured'}")
         for b in (self.undo_btn, self.redo_btn, self.export_btn):
             b.setEnabled(False)
         self.undo.canUndoChanged.connect(self.undo_btn.setEnabled)
@@ -128,7 +129,8 @@ class CurvePage(Page):
         try:
             curve = self.session.device.curve()
         except DeviceError as exc:
-            QMessageBox.warning(self, "Could not read the V/F table", f"{exc}\n\n{exc.detail}")
+            show_error(self, "Could not read the V/F table", "The driver's V/F table could not be read.", exc,
+                       "Check that the NVIDIA driver is running, then Read curve again. Diagnostics has more.")
             return
         self.stock = [(p.voltage_mv, p.frequency_mhz) for p in curve]
         found = discover(self.session.profile_dirs)
@@ -157,12 +159,15 @@ class CurvePage(Page):
             box.setCurrentIndex(index if index >= 0 else 0)
             box.blockSignals(False)
         if self.compare[0].currentIndex() == 0 and self.profiles:
-            # Default to the most recent profile that passed backend validation.
-            validated = [i for i, e in enumerate(self.profiles) if e.provenance.badge == "VALID"
-                         and getattr(evidence.get(e.name), "verdict", "") != "unstable"]
-            best = max(validated or range(len(self.profiles)),
-                       key=lambda i: str(self.profiles[i].data.get("created") or ""))
-            self.compare[0].setCurrentIndex(best + 1)
+            # Default to the most recent profile that passed backend validation,
+            # else the most recent one without a recorded driver reset. An
+            # unstable profile is never preselected; with only those, show none.
+            usable = [i for i, e in enumerate(self.profiles)
+                      if getattr(evidence.get(e.name), "verdict", "") != "unstable"]
+            validated = [i for i in usable if self.profiles[i].provenance.badge == "VALID"]
+            if validated or usable:
+                best = max(validated or usable, key=lambda i: str(self.profiles[i].data.get("created") or ""))
+                self.compare[0].setCurrentIndex(best + 1)
         self.loaded = True
         cap = self.session.capability
         self.facts.set("points", len(curve))
