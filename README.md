@@ -6,6 +6,20 @@ OC Optimize characterizes and tunes an NVIDIA GPU's voltage/frequency (V/F) curv
 
 ![Monitor page in a simulated session](docs/screenshots/01-monitor.png)
 
+## Is it safe to try?
+
+Plain answers for a first look:
+
+- **Will it change my card?** Only if it is an RTX 3070 Founders Edition on driver 617.42, you run the app as administrator, and the safety check passes on your PC. Every other NVIDIA card gets monitoring only: live clocks, voltage, power and temperatures. Nothing is written.
+- **What if it gets too hot?** Every test has hard stops: 78 °C core, 93 °C hotspot, the factory power limit and a voltage ceiling. When a stop trips, the test ends and the card goes back to stock settings.
+- **What if I want out?** Press **Stop** (Ctrl+.) at any time, or close the app. It finishes the step it is on, puts the card back on stock settings and checks the readback.
+- **What if the PC crashes or loses power mid-test?** A separate watchdog process rolls the card back if the app stops responding. Any test that did not finish is recorded, and no new test can start until **Diagnostics → Recover…** has restored stock and confirmed it.
+- **Does it apply anything at boot?** No. A tuned profile is applied only when you choose to.
+- **The safety check failed. Now what?** The Optimize page says which step stopped, why, and what to try. The most common cause is heat: on the developer's own card, the stock check only passed with the fans at 100 %.
+- **Fine print.** This is alpha software, provided as is under the [Apache 2.0 license](LICENSE). Changing clocks and voltages is at your own risk. Check the download against `SHA256SUMS` before you run it.
+
+Have a different NVIDIA card? A read-only diagnostic report helps us add it: see the [tester guide](docs/tester-guide.md).
+
 ## Desktop app (Windows)
 
 Download `oc-optimize-windows-x64.zip` from a release, verify it against `SHA256SUMS`, unzip, and start `OC Optimize.cmd` ([install guide](docs/install.md)). It opens in a simulated session that touches no GPU. Start `oc-optimize\OC Optimize.exe --gpu <UUID>` to watch a real card read-only.

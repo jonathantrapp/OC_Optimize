@@ -16,6 +16,7 @@ from PySide6.QtGui import QPainter, QPen
 from PySide6.QtWidgets import QComboBox, QFrame, QGridLayout, QHBoxLayout, QSizePolicy, QVBoxLayout, QWidget
 
 from .. import theme
+from ..gate_hint import gate_failure_note
 from ..widgets.common import Panel, button, label
 
 DONE, CURRENT, BLOCKED, LATER = "done", "current", "blocked", "later"
@@ -291,7 +292,8 @@ class GuidedFlow(QWidget):
         gate_text = page.step_state["gate"].text
         self.notes["gate"].setText("" if not allowed else (
             "Passed " + gate_text.removeprefix("passed ") + "." if gate_ok
-            else "Not run yet." if gate_text == "not run" else "Failed: History has the backend's reason."))
+            else "Not run yet." if gate_text == "not run" else "Running now." if gate_text == "running"
+            else gate_failure_note(safety.gate, interrupted=gate_text == "interrupted")))
         hours = getattr(page, "estimate_hours", None)
         vf_note = ("Done: " + page.step_state["vf"].text + "." if vf_done else "Not run yet.")
         if hours and not vf_done:

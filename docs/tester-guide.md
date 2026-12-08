@@ -6,7 +6,8 @@ stage R of the [validation program](validation-program.md); later stages
 (which do write) are done only with a maintainer, never from this guide.
 
 You need Windows 10 or 11 x64 and an NVIDIA GPU with a current driver. You
-do not need Python or any developer tools.
+do not need Python or any developer tools. Desktop cards and laptop GPUs are
+both welcome; say which one you have when you send the report.
 
 ## 1. Get the app
 
@@ -75,9 +76,9 @@ the command printed after removing paths.
 
 ## 6. Send it
 
-Attach `diagnostics.json` to a GitHub issue titled
-`Diagnostics: <card name> <driver version>`, and say whether the card is
-factory-overclocked and which cooler/board partner it is.
+Open a new issue with the **Card diagnostics report** form
+(Issues → New issue). It asks for the card, desktop or laptop, board partner,
+driver and app version. Attach `diagnostics.json` in the form.
 
 ## What happens next
 

@@ -118,6 +118,8 @@ class JournalReader:
             result.append({"gpu": gpu, "created": created, "passed": bool(passed), "mode": data.get("mode"),
                            "finished": bool(data.get("finished")),
                            "binding": data.get("binding") or {}, "id": data.get("id"),
+                           "steps": [{k: st.get(k) for k in ("name", "ok", "error")}
+                                     for st in data.get("steps") or () if isinstance(st, dict)],
                            "provenance": from_record(data.get("mode"), passed=bool(passed))})
         return result
 
