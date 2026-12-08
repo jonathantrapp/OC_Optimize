@@ -78,6 +78,9 @@ The final rollback of every supervised command follows the same rule.
   message; the GUI's status bar showed the latch, the command line did not.
   The command now fails with "Emergency stop latched during this command".
   Found with the frozen job host and an injected thermal fault.
+- Desktop app memory grew about 10 MB an hour on a live page: the
+  status-bar memory meter built a new ctypes type on every update (found by a
+  3-hour soak). The types are built once now.
 - `scripts\uninstall.ps1`: removes exactly what `install.ps1` recorded
   (files, shortcut, PATH entry) and keeps `local\` unless `-RemoveData`;
   refuses a folder without an install record or a running installation.
@@ -127,7 +130,7 @@ indicative.
 | CPU, Monitor page live (2 Hz) | 1.5 % of one core (0.08 % of the machine) |
 | CPU, minimized | 0.03 % of one core |
 | Memory, Monitor page live | 102 MB working set, 58 MB private; peak working set 106 MB |
-| Private memory over 10 minutes live | 58.4 to 60.1 MB (+1.7 MB). Too short to tell a slow leak from warm-up; a multi-hour check is still to do |
+| Private memory over time, Monitor page live | Grew about 10 MB an hour before the memory-meter fix (see Other); the fixed build's soak is in `VERIFICATION.md` |
 | Bundle | 93 files, 175 MB unpacked (app 67 MB, native tools 108 MB) |
 
 ## Verification
