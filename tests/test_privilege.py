@@ -121,3 +121,35 @@ class GuiPreflightTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ForceP2Tests(unittest.TestCase):
+    """A gate whose VRAM workload is held in P2 stops at the first reference,
+    explains the driver setting, and changes nothing."""
+
+    def test_gate_stops_at_the_first_reference_with_the_driver_setting_named(self):
+        from oc_optimize.safety import ControlFailure
+        emu = Emulator(cuda_force_p2=True)
+        self.addCleanup(emu.close)
+        with self.assertRaises(ControlFailure) as caught:
+            campaigns.integration_test(emu.args(out=emu.path / "gate.json"))
+        message = str(caught.exception)
+        self.assertIn("CUDA - Force P2 State", message)
+        self.assertIn("does not change driver settings", message)
+        self.assertIn("Nothing was changed on the GPU", message)
+        import json
+        import sqlite3
+        from contextlib import closing
+        with closing(sqlite3.connect(emu.db)) as db:
+            records = [json.loads(r[0]) for r in db.execute("SELECT record FROM hardware_trial ORDER BY rowid")]
+        self.assertEqual([r.get("workloads") or r.get("phase") for r in records if r.get("phase") == "reference"],
+                         [["vram"]])  # vram ran first; cuda, vulkan, cuda-check never started
+        state = emu.read()
+        self.assertEqual(state["offsets"], {"core": 0, "memory": 0})
+        self.assertFalse([w for w in state.get("writes", []) if not w[0].startswith("reset") and w[-1] not in ("0",)])
+        self.assertIsNone(state["lock"])
+
+    def test_p0_is_still_required_for_the_gate(self):
+        """Running the VRAM reference first must not relax the requirement."""
+        from oc_optimize.hardware import force_p2_message
+        self.assertIn("not P0", force_p2_message("vram", ["P2", "P3"]))

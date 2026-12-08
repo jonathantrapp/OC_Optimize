@@ -515,6 +515,17 @@ def log_event(db, trial_id, source, detail):
                    (utc_now(), trial_id, source, detail))
 
 
+def force_p2_message(workload, pstates):
+    """Why a memory workflow cannot run while a stock workload stays out of P0."""
+    return (f"The stock {workload} workload ran in {', '.join(pstates or ['an unknown P-state'])}, not P0. Memory "
+            "offsets are P0 settings, so OC Optimize cannot test or validate memory changes unless the workload "
+            "runs in P0. The usual cause is the NVIDIA driver setting 'CUDA - Force P2 State' (On by default on "
+            "GeForce drivers), which holds CUDA programs in P2; measured on the RTX 3070 FE with driver 617.42 "
+            "(P2 with the setting On, P0 with it Off). OC Optimize does not change driver settings. To continue, "
+            "set 'CUDA - Force P2 State' to Off in NVIDIA Profile Inspector (global profile), apply, and run this "
+            "command again; you can set it back afterwards. Nothing was changed on the GPU.")
+
+
 def restore_all(driver):
     """Return every knob this tool can write to stock. Each write is attempted
     even if an earlier one fails; verification decides the result."""
@@ -610,7 +621,7 @@ class HardwareSession:
         return self.db.execute("SELECT 1 FROM hardware_trial WHERE state='pending' AND gpu=?",
                                (self.driver.gpu.casefold(),)).fetchone() is not None
 
-    def establish(self, reference_workloads=("cuda",), seconds=20):
+    def establish(self, reference_workloads=("cuda",), seconds=20, require_p0_memory=False):
         """Identity, stock state, and a stock reference for each workload,
         plus the deterministic ``cuda-check`` health reference that
         ``clean_baseline`` compares against after a failed candidate."""
@@ -626,6 +637,12 @@ class HardwareSession:
             fingerprint=fingerprint, protection=protection_plane(settings),
             curve=[asdict(point) for point in curve], idle=idle, factory_limit_w=idle["power_limit_w"],
         )
+        # ``require_p0_memory``: the caller needs the VRAM workload in P0 (P0
+        # memory offsets do not apply in P2). Run that reference first and
+        # stop there, instead of after every reference.
+        needs_p0 = require_p0_memory and "vram" in reference_workloads
+        if needs_p0:
+            reference_workloads = ("vram", *(n for n in reference_workloads if n != "vram"))
         for name in reference_workloads:
             record = self.trial(TrialSpec("reference", "reference", (name,),
                                           max(seconds, WORKLOADS[name].min_seconds + 5)))
@@ -635,6 +652,8 @@ class HardwareSession:
             summary = record["operating"].get(name, {})
             if name == "vram":
                 self.baseline.stock_memory_mhz = summary.get("p0_memory_mhz")
+                if needs_p0 and self.baseline.stock_memory_mhz is None:
+                    raise ControlFailure(force_p2_message(name, summary.get("pstates")))
         return self.baseline
 
     # ----- trial ----------------------------------------------------------------------------

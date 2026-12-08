@@ -207,7 +207,9 @@ def operating(state):
         mv, freq = IDLE_MV, 210.0
     if not load:
         return (mv if state["lock"] is not None else IDLE_MV), (freq if state["lock"] is not None else 210.0), 405.0, "P8"
-    if load["kind"] == "cuda":
+    if load["kind"] == "cuda" or (state.get("cuda_force_p2") and load["kind"] in ("vram", "mixed")):
+        # ``cuda_force_p2``: the driver's "CUDA - Force P2 State" holding every
+        # CUDA-based stressor load in P2 (measured on 617.42 with the setting On).
         return mv, freq, P2_MEMORY, "P2"
     return mv, freq, P0_MEMORY + state["offsets"]["memory"], "P0"
 

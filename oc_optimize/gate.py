@@ -25,7 +25,7 @@ import json
 import time
 import uuid
 
-from .hardware import TrialSpec, log_event, recover, verify_stock, write_record
+from .hardware import TrialSpec, force_p2_message, log_event, recover, verify_stock, write_record
 from .model import ScanError
 from .native import sha256
 from .nvoc import INTERFACE, Authorization, utc_now
@@ -166,7 +166,7 @@ def _expect_pass(record):
 
 
 def _references(session):
-    session.establish(reference_workloads=("cuda", "vulkan", "vram"), seconds=20)
+    session.establish(reference_workloads=("cuda", "vulkan", "vram"), seconds=20, require_p0_memory=True)
     rows = session.db.execute(
         "SELECT record FROM hardware_trial WHERE gpu=? AND state='completed' ORDER BY rowid DESC LIMIT 4",
         (session.driver.gpu.casefold(),)).fetchall()
@@ -174,8 +174,7 @@ def _references(session):
     samples = [s for record in records for s in record["samples"] if s.get("workload") in ("cuda", "cuda-check")]
     pstates = {name: summary.get("pstates") for record in records for name, summary in record["operating"].items()}
     if session.baseline.stock_memory_mhz is None:
-        raise ControlFailure(f"The VRAM workload did not run in P0 ({pstates.get('vram')}); P0 memory offsets "
-                             "would not apply to it")
+        raise ControlFailure(force_p2_message("vram", pstates.get("vram")))
     return {"samples": samples, "pstates": pstates}
 
 
