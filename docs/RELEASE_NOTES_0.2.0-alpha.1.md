@@ -6,8 +6,9 @@ validated board: RTX 3070 Founders Edition (GA104, PCI 10DE:2484 /
 Every other recognised NVIDIA GPU is read-only. See the
 [hardware compatibility matrix](hardware-compatibility.md).
 
-**This build has not been run on a physical GPU.** All testing of 0.2.0-alpha.1
-used the simulator and the test-only NVOC emulator. The physical evidence for
+**This build has not yet passed on a physical GPU.** Its automated testing used the
+simulator and the test-only NVOC emulator. The first supervised attempts on the reference
+card ran stock workloads only and found three prerequisites (below). The physical evidence for
 the validated board is from 0.1.0-alpha.7 ([notes](RELEASE_NOTES_alpha7.md)).
 The safety envelope, gate, watchdog and arbitration are unchanged since then.
 **Stop handling during native commands and rollbacks changed** (below): it was
@@ -71,7 +72,32 @@ code and 0 of 16 after the fix, source and frozen job host. Three causes:
 The final rollback of every supervised command follows the same rule.
 `tests/test_stop_points.py` stops the backend at each lifecycle point.
 
+### Found in the first supervised physical attempt (2026-12-08)
+The release candidate was taken to the reference RTX 3070 FE. Three integration-gate attempts
+did not pass, and none of them wrote a non-stock value that stayed on the card:
+- **Administrator rights.** NVAPI refuses clock writes from a process that is not elevated
+  (`NVAPI_INVALID_USER_PRIVILEGE`), including the watchdog's restore writes. The gate ran its
+  stock references and failed at the first write. Hardware-writing commands and the GUI's jobs
+  now check for elevation before any workload and stop with an actionable message. Read-only
+  commands and emulated jobs need no elevation; OC Optimize never elevates itself.
+- **CUDA - Force P2 State.** With this driver profile setting On, the memory workloads never
+  reached P0, so the gate could not check memory offsets. The gate now runs its VRAM reference
+  first and stops before any write with a message naming the setting. OC Optimize never changes
+  driver settings. Evidence: one GA104 card, driver 617.42.
+- **Hotspot at stock.** A stock reference reached the 93 °C default hotspot stop. The stop
+  worked as designed: it latched, and `hardware-recover` cleared it. The default is unchanged.
+  `--hotspot-c` accepts up to 95 °C for operators who accept that margin; see
+  [troubleshooting](troubleshooting.md).
+
 ### Other
+- V/F and VRAM scans print each trial's outcome with its reason (for example why a point was
+  inconclusive) and a summary per voltage bin.
+- After a failed candidate, the stock re-check uses a 15 s hang grace instead of 45 s, so a hung
+  stressor no longer costs two full grace periods.
+- An unreadable journal stops with a message saying that nothing was written and what to do;
+  the file is left unchanged.
+- The GUI's "Trial left pending" banner no longer disappears while a job runs if the trial was
+  pending before that job started.
 - A supervised command whose last trial tripped the hardware watchdog (for
   example the 78 °C thermal stop) journaled every trial, verified stock and
   then **exited successfully with the emergency stop latched** and no
@@ -108,9 +134,17 @@ The final rollback of every supervised command follows the same rule.
 - The native bundle is unchanged (interface `oc-optimize-nvoc/3 4c05f97`).
 
 ## Known limitations
-- No physical-GPU test of this build (see above).
-- Read-only support for other NVIDIA GPUs has been exercised only in
-  simulation and classification tests, not on those cards.
+- No passing physical-GPU run of this build yet (see above). Its gate, stop
+  and GUI checks on the reference card are pending.
+- Hardware writes need an elevated process (Run as administrator).
+- CUDA - Force P2 State must be Off for the gate and the VRAM scan. OC
+  Optimize detects it but does not change it.
+- The GUI has no setting for the temperature stops; GUI jobs use the
+  defaults (78 °C core, 93 °C hotspot). The CLI accepts `--core-c` up to
+  80 °C and `--hotspot-c` up to 95 °C.
+- Other NVIDIA GPUs are read-only, and that read-only support has been
+  exercised only against synthetic fixtures (simulated boards and
+  classification tests), never on those cards.
 - Executables are not code-signed (SmartScreen warning).
 - The build is pinned but not bit-for-bit reproducible ([release process](release-process.md)).
 - Board-power checks are per 0.5 s sample (a single 220.07 W sample on a

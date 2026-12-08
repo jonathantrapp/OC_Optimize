@@ -40,8 +40,11 @@ test fails if any of them could write.
 
 - The desktop app, its job host and the CLI were tested as a frozen Windows
   x64 bundle from an isolated folder, against the simulator and the emulator.
-- **This build has not been run against a physical GPU.** The physical
-  evidence above comes from 0.1.0-alpha.7. Since then the backend gained the
+- **This build has not yet passed on a physical GPU.** On 2026-12-08 its
+  integration gate was attempted three times on the validated card. Only stock
+  workloads ran; the attempts stopped on CUDA Force P2, a 93 °C hotspot stop
+  at stock, and missing administrator rights ([troubleshooting](troubleshooting.md)).
+  The physical evidence above comes from 0.1.0-alpha.7. Since then the backend gained the
   capability model (`oc_optimize/devices.py`): the validated-target check now
   goes through `classify`, with the same identity fields. The safety envelope,
   gate, watchdog and arbitration are unchanged. Stop handling changed: a stop
