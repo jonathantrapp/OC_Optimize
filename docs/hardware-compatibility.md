@@ -18,16 +18,23 @@ Three kinds of evidence appear below. They are not interchangeable:
 |---|---|---|---|---|
 | RTX 3070 Founders Edition: GA104, PCI 10DE:2484, subsystem 10DE:146B, Samsung GDDR6 8 GB, driver **617.42** | `validated` | Yes: supervised only, after the integration gate passes on that card, driver and binary set | **Yes, one card** (0.1.0-alpha.7): integration gate, per-voltage V/F scan, VRAM scan, profile validation, game holds. See [RELEASE_NOTES_alpha7.md](RELEASE_NOTES_alpha7.md) | Full: every hardware command runs against the emulator in the test suite, with fault injection |
 | Same RTX 3070 FE on another driver | `read-only` unless the operator passes `--driver <version>`; the gate then re-checks the V/F semantics | Only after `--driver` and a passing gate | None on other drivers | Classification tests |
-| Other GA104 boards (partner RTX 3070, 3060 Ti, 3070 Ti) | `read-only` | No | None | `rtx3070-partner` simulation preset |
-| Other Ampere (GA102, GA106, GA107) | `read-only` | No | None | `rtx3080-fe` simulation preset |
-| Ada Lovelace (AD10x) | `read-only` | No | None | `rtx4070` simulation preset |
-| Turing, Blackwell | `read-only` (recognised architectures) | No | None | Classification tests only |
+| Other GA104 boards (partner RTX 3070, 3060 Ti, 3070 Ti) | `read-only` | No | None | `rtx3070-partner` simulation preset; emulated gate refusal (partner 3070, 3070 Ti) |
+| Other Ampere (GA102, GA106, GA107) | `read-only` | No | None | `rtx3080-fe` simulation preset; emulated gate refusal (GA102) |
+| Ada Lovelace (AD10x) | `read-only` | No | None | `rtx4070` simulation preset; emulated gate refusal (AD104) |
+| Turing, Blackwell | `read-only` (recognised architectures) | No | None | Classification tests; emulated gate refusal (TU104, GB202) |
 | Pascal, Volta | `read-only` (recognised architectures) | No | None | None beyond the architecture table |
 | Unknown NVIDIA chip, unreadable identity, non-NVIDIA device | `unsupported` | No | — | Classification tests |
 
 "Read-only" means: live telemetry, the V/F curve view, history, reports,
 diagnostics and the [sanitized diagnostic export](tester-guide.md). The
 Optimize, Stability and Recover actions are disabled with the reason shown.
+
+"Emulated gate refusal" (`tests/test_compat_campaign.py`): the test-only NVOC
+emulator presents a synthetic identity from
+`tests/fixtures/synthetic-gpu-identities.json` (ten cards across RTX 20, 30,
+40 and 50) and the supervised integration gate must refuse it before its
+first write. These fixtures are not measurements and not authorization; the
+test fails if any of them could write.
 
 ## What 0.2.0-alpha.1 itself was tested on
 

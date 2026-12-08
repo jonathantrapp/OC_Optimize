@@ -111,7 +111,18 @@ The final rollback of every supervised command follows the same rule.
 
 ## Measurements (portable build, simulated session)
 
-MEASUREMENTS_PLACEHOLDER
+Windows 11, 20-thread desktop CPU, portable bundle unpacked to a folder with
+no Python on PATH, GUI with a fresh work folder. One machine, one run; treat as
+indicative.
+
+| Measure | Result |
+|---|---|
+| Start to main window | 1.5 s first launch after unpacking, then 0.9 s and 0.5 s |
+| CPU, Monitor page live (2 Hz) | 1.5 % of one core (0.08 % of the machine) |
+| CPU, minimized | 0.03 % of one core |
+| Memory, Monitor page live | 102 MB working set, 58 MB private; peak working set 106 MB |
+| Private memory over 10 minutes live | 58.4 to 60.1 MB (+1.7 MB). Too short to tell a slow leak from warm-up; a multi-hour check is still to do |
+| Bundle | 93 files, 175 MB unpacked (app 67 MB, native tools 108 MB) |
 
 ## Verification
 - `python -m unittest discover -s tests`: 254 tests, OK, none skipped, 891 s (Windows 11,
