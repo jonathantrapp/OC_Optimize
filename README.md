@@ -2,7 +2,26 @@
 
 OC Optimize characterizes and tunes an NVIDIA GPU's voltage/frequency (V/F) curve and memory clock under supervision, built on a guarded build of [NVOC v0.3.1-alpha.1](https://github.com/Skyworks-Neo/nvoc/tree/v0.3.1-alpha.1). The target is a Windows 11 x64 RTX 3070 Founders Edition (GA104, Samsung 8 GB GDDR6) on NVIDIA driver 617.42.
 
-> **Status (alpha.7).** The hardware paths are tested end to end against a test-only GPU emulator, with fault injection. Alpha.7 is also the first version run on the physical target card: one RTX 3070 FE on driver 617.42, under supervision. See [docs/RELEASE_NOTES_alpha7.md](docs/RELEASE_NOTES_alpha7.md) for what was measured, including a profile that passed compute validation but crashed in games. On any other setup, treat your first run as integration validation and follow the [supervised Windows procedure](docs/windows-validation.md). Results from a GPU are labelled `HARDWARE_MEASURED`; results from the test-only GPU emulator are labelled `EMULATED`; simulator output is labelled `SIMULATED`.
+> **Status (0.2.0-alpha.1, pre-release).** This version adds a Windows desktop app and a portable build that needs no Python. Writes are possible on **one exact board**: an RTX 3070 Founders Edition on driver 617.42, supervised, after the integration gate passes on that card. Every other recognised NVIDIA GPU is **read-only** (monitoring, curve view, history, diagnostics). That is not universal NVIDIA support; see the [hardware compatibility matrix](docs/hardware-compatibility.md). The physical measurements come from 0.1.0-alpha.7 on one RTX 3070 FE ([release notes](docs/RELEASE_NOTES_alpha7.md)); this build was tested against the simulator and the GPU emulator only ([0.2.0-alpha.1 notes](docs/RELEASE_NOTES_0.2.0-alpha.1.md)). Results from a GPU are labelled `HARDWARE_MEASURED`; from the test-only emulator, `EMULATED`; from the simulator, `SIMULATED`.
+
+![Monitor page in a simulated session](docs/screenshots/01-monitor.png)
+
+## Desktop app (Windows)
+
+Download `oc-optimize-windows-x64.zip` from a release, verify it against `SHA256SUMS`, unzip, and start `OC Optimize.cmd` ([install guide](docs/install.md)). It opens in a simulated session that touches no GPU. Start `oc-optimize\OC Optimize.exe --gpu <UUID>` to watch a real card read-only.
+
+| Page | What it shows or does |
+|---|---|
+| Monitor | Live telemetry at 2 Hz: clocks, voltage, power, temperatures, limiter, safety envelope |
+| History | Journaled trials with their telemetry and raw records |
+| Benchmarks | Imported benchmark results, scoped by GPU, power limit and session |
+| Optimize | The supervised campaign: gate → V/F scan → VRAM scan → validation, guided or advanced |
+| Curve | The V/F curve: stock, current and profile curves, with a draft editor |
+| Profiles | Built profiles, their tier and stability evidence |
+| Stability | Validation and game-hold evidence for profiles |
+| Diagnostics | Safety state, recovery, doctor, watchdog self-test, [diagnostic export](docs/tester-guide.md), events |
+
+The app runs every hardware command through the unchanged backend in a separate job host: same gate, authorization, watchdog, arbitration, journal and rollback as the CLI. Stopping a job (Ctrl+.), closing the window or the app crashing all lead to a verified return to stock. Screenshots of every page: [docs/screenshots](docs/screenshots/).
 
 ## What it does on hardware
 
@@ -10,6 +29,7 @@ OC Optimize characterizes and tunes an NVIDIA GPU's voltage/frequency (V/F) curv
 |---|---|---|
 | Installation check | `doctor` | none |
 | Stock readback | `hardware-check` | none |
+| Sanitized diagnostics for testers | `diagnostic-export` | none |
 | **Integration test (gate)** | `hardware-integration-test --supervised` | small negative offsets, one ~800 mV lock, watchdog and recovery drills |
 | Runtime and trial estimate | `estimate` | none |
 | Per-voltage V/F characterization | `hardware-vf-scan --supervised` | one point offset plus a voltage lock on that point |
@@ -28,18 +48,18 @@ OC Optimize characterizes and tunes an NVIDIA GPU's voltage/frequency (V/F) curv
 
 ## Install (Windows)
 
-Download a release and verify it, with no toolchain needed. The native bundle includes `nvoc-cli.exe`, the CUDA+Vulkan stressor, the NVRTC runtime DLLs and a hash manifest.
+See [docs/install.md](docs/install.md): portable zip, or the per-user installer `scripts\install.ps1` (hash, manifest and interface checks; Start Menu shortcut; no administrator rights). The native bundle includes `nvoc-cli.exe`, the CUDA+Vulkan stressor, the NVRTC runtime DLLs and a hash manifest.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Version <release-tag>   # or -Archive <zip> -Sha256 <hash>
 oc-optimize.cmd doctor
 ```
 
-To build it yourself, run `scripts\build-native.ps1`. It installs the pinned Rust toolchain, verifies the upstream commit and submodule, applies `patches/nvoc-guarded-interface.patch`, runs the Rust tests and downloads the hash-pinned NVRTC wheel. CI builds the same bundle on `windows-latest` (`.github/workflows/ci.yml`). The Linux build and cross-build script is `scripts/build-native.sh`.
+To build it yourself, see [docs/release-process.md](docs/release-process.md): `scriptsuild-native.ps1` builds the patched NVOC tools (pinned toolchain, verified upstream commit, `patches/nvoc-guarded-interface.patch`, hash-pinned NVRTC), and `packaginguild-windows.ps1` freezes the app and assembles the zip. CI builds the same bundle on `windows-latest`.
 
 ## Simulator, benchmark and dashboard (any OS)
 
-Python 3.11+ standard library only.
+Python 3.11+ standard library only (the desktop app additionally needs PySide6: `python -m oc_optimize_gui`).
 
 ```text
 python -m oc_optimize simulate
@@ -61,4 +81,4 @@ python -m oc_optimize import-3dmark result.xml --configuration cap-900mV --bench
 
 3DMark XML imports are stored as `hardware-measured` history with the file's SHA-256. The 3DMark export schema isn't published. The importer takes a numeric element whose tag contains "score", and when there is more than one it requires `--score-tag`.
 
-[Supervised Windows validation](docs/windows-validation.md) · [Architecture, units and data formats](docs/architecture.md) · [NVOC source audit and patch](docs/upstream-audit.md)
+[Hardware compatibility](docs/hardware-compatibility.md) · [Install](docs/install.md) · [Supervised Windows validation](docs/windows-validation.md) · [Architecture, units and data formats](docs/architecture.md) · [Validation program for other GPUs](docs/validation-program.md) · [Tester guide](docs/tester-guide.md) · [Release process](docs/release-process.md) · [Privacy checks](docs/privacy-checks.md) · [NVOC source audit and patch](docs/upstream-audit.md)

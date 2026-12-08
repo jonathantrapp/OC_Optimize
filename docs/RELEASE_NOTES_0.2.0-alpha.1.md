@@ -1,0 +1,126 @@
+# OC Optimize 0.2.0-alpha.1: release notes
+
+Pre-release. Supervised hardware use only. Writes remain limited to one
+validated board: RTX 3070 Founders Edition (GA104, PCI 10DE:2484 /
+10DE:146B, Samsung GDDR6 8 GB) on NVIDIA driver 617.42, Windows 11 x64.
+Every other recognised NVIDIA GPU is read-only. See the
+[hardware compatibility matrix](hardware-compatibility.md).
+
+**This build has not been run on a physical GPU.** All testing of 0.2.0-alpha.1
+used the simulator and the test-only NVOC emulator. The physical evidence for
+the validated board is from 0.1.0-alpha.7 ([notes](RELEASE_NOTES_alpha7.md)).
+The safety envelope, gate, watchdog and arbitration are unchanged since then.
+**Stop handling during native commands and rollbacks changed** (below): it was
+tested only against the emulator and must be part of the supervised physical
+validation. The gate must be re-run anyway, because it is bound to the app
+version.
+
+## New
+
+### Desktop app (Windows)
+- PySide6 app over the unchanged backend: Monitor, History, Benchmarks,
+  Optimize (guided and advanced), Curve, Profiles, Stability, Diagnostics.
+- Every hardware command runs in a separate job host through the same
+  backend code as the CLI. Stop (Ctrl+.), closing the window or the GUI
+  crashing all lead to the backend's verified return to stock.
+- Provenance on every number and chart (`SIMULATED`, `EMULATED`,
+  `HARDWARE_MEASURED`); safety state (support level, gate, emergency stop,
+  job) always visible in the device bar.
+- Starts in a simulated session that cannot reach a GPU. `--gpu <UUID>`
+  watches a real card read-only; writes need a validated card and the gate.
+
+### Portable Windows x64 build
+- `OC Optimize.exe` (windowed), `oc-optimize-host.exe` (job host) and
+  `oc-optimize.exe` (CLI) share one runtime. No Python, Qt or developer tools
+  needed. Icon and version resources on all three.
+- Third-party license texts and notices in `licenses\` (Python, Qt and
+  PySide6 under LGPL-3.0, PyInstaller, NVOC, NVRTC).
+- `scripts\install.ps1` adds a Start Menu shortcut (no admin rights).
+
+### Multi-GPU groundwork (read-only)
+- Capability model (`devices.py`): `validated`, `read-only` or `unsupported`
+  from the card's identity; only `validated` may write, and writes still need
+  the gate. Pascal to Blackwell are recognised read-only.
+- `diagnostic-export` (CLI and Diagnostics → Export…): a sanitized,
+  read-only report of a card for the [validation program](validation-program.md).
+  Allowlisted fields only; the GPU UUID is replaced by a one-way pseudonym;
+  the export is refused if it would contain the UUID, user name, computer
+  name or home folder. [Tester guide](tester-guide.md).
+
+### Privacy and supply chain
+- Pre-commit hook, CI workflow and release gate for secrets and personal
+  data (`tools/privacy_check.py`, Gitleaks); GitHub Actions pinned to commit
+  SHAs; build tools pinned (`packaging/requirements-build.txt`).
+
+## Fixes found while preparing this release
+
+### Stop requests during rollback (safety)
+A Stop from the GUI could latch the emergency stop with
+`rollback unverified: KeyboardInterrupt`, leaving a pending trial that needed
+Recover, although the GPU was at stock. A seeded stop harness (GUI launch
+flags, 16 random stop times) reproduced it in 4 of 16 runs on the previous
+code and 0 of 16 after the fix, source and frozen job host. Three causes:
+- NVOC was terminated when a stop arrived while it ran (possibly mid driver
+  write). A stop now waits for the running command, still bounded by the
+  8 s watchdog timeout, and takes effect after it.
+- A stop during the post-trial rollback abandoned the rollback. The rollback
+  now completes and verifies stock first; a second stop still latches the
+  emergency stop, as before.
+- The trial was then left pending with the watchdog armed. It is now
+  disarmed and the trial journaled before the stop takes effect.
+The final rollback of every supervised command follows the same rule.
+`tests/test_stop_points.py` stops the backend at each lifecycle point.
+
+### Other
+- `scripts\uninstall.ps1`: removes exactly what `install.ps1` recorded
+  (files, shortcut, PATH entry) and keeps `local\` unless `-RemoveData`;
+  refuses a folder without an install record or a running installation.
+- Documentation renders (`--render`) no longer open the installed app's
+  journal and profiles, which could put the local user's hardware history
+  into screenshots.
+- `privacy_check --archive` reports PyInstaller archive entries or PYZ
+  modules it cannot read instead of passing them.
+- `build-windows.ps1` builds from a `git archive` export (it passed
+  PyInstaller an empty `SOURCE_DATE_EPOCH`).
+- GUI jobs stop when the GUI goes away (end of file on the host's stdin),
+  not only on an explicit stop; all output is delivered before "finished";
+  closing the window waits for the rollback.
+- Job host: after a stop, the frozen build could not start NVOC for the
+  final rollback (stale Win32 standard-input handle, WinError 6); the
+  emergency stop latched. The host now sets the handle explicitly.
+- Job host output is UTF-8 (the GUI showed "°C" as a replacement character).
+- A stop that arrives while the backend is still starting exits cleanly (130).
+- Emulator tests: sample counts that held under CPU load (memtest and VRAM
+  screens), without changing any backend check.
+
+## Upgrading from 0.1.0-alpha.7
+- Re-run the integration gate before any write: gates are bound to the app
+  version. Profiles and journals are kept (`local\`).
+- The native bundle is unchanged (interface `oc-optimize-nvoc/3 4c05f97`).
+
+## Known limitations
+- No physical-GPU test of this build (see above).
+- Read-only support for other NVIDIA GPUs has been exercised only in
+  simulation and classification tests, not on those cards.
+- Executables are not code-signed (SmartScreen warning).
+- The build is pinned but not bit-for-bit reproducible ([release process](release-process.md)).
+- Board-power checks are per 0.5 s sample (a single 220.07 W sample on a
+  220 W limit stops a hold); unchanged from alpha.7.
+- Game stability cannot be proven by the built-in validation plan; game
+  holds remain the deciding evidence.
+
+## Measurements (portable build, simulated session)
+
+MEASUREMENTS_PLACEHOLDER
+
+## Verification
+- `python -m unittest discover -s tests`: 254 tests, OK, none skipped, 891 s (Windows 11,
+  Python 3.12, offscreen Qt). Later commits before the release candidate
+  changed only documentation and `tools/privacy_check.py`, whose 14 tests
+  were re-run (OK).
+- Frozen bundle from an isolated folder with no Python on PATH: `doctor`
+  (manifest and interface verified), `self-test`, `simulate`,
+  `hardware-report`, `estimate`, every GUI page rendered, emulated gate,
+  stop, GUI-lost, thermal stop and diagnostic export through the frozen job
+  host.
+- Release assets: `oc-optimize-windows-x64.zip`, source zip, `SHA256SUMS`.

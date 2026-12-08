@@ -20,7 +20,65 @@
 | `benchmark.py` | Search-strategy comparison on synthetic silicon. |
 | `hwreport.py`, `dashboard.py`, `static/` | Hardware reports and the read-only dashboard. |
 | `native.py` | Locating the bundle, manifest verification, `doctor`. |
+| `devices.py` | Capability model: classifies a GPU as `validated`, `read-only` or `unsupported`; only `validated` may write. |
+| `diagnostics.py` | Sanitized read-only `diagnostic-export` for the [validation program](validation-program.md). |
 | `engine.py`, `sim.py`, `search.py`, `report.py`, `store.py` | The original simulator, GP search and reports (kept; labelled `SIMULATED`). |
+
+## Desktop app (`oc_optimize_gui`, 0.2)
+
+The PySide6 app never performs a hardware operation itself.
+
+| Piece | Role |
+|---|---|
+| `session.py` | One device (simulated, or a physical GPU read-only), its capability, the job runner and the safety state shown in the device bar |
+| `services/telemetry.py` | Read-only poller on a `QThread` at 2 Hz into a ring buffer; charts and readouts subscribe to it |
+| `services/commands.py` | Builds a `JobSpec` for each backend command (gate, scans, validation, trial, recover, doctor, self-test, diagnostic export, report) with its bounds and time estimate |
+| `services/jobs.py` | `JobRunner`: refuses write commands on a GPU that is not `validated` before any dialog, starts one job at a time in a child **job host**, streams its output, and stops it with a `stop` line |
+| `jobhost.py` | Runs the unmodified backend command (gate, authorization, arbitration, watchdog, journal, rollback). A `stop` line, or end of file on its stdin (the GUI exited or crashed), raises `KeyboardInterrupt` in the backend's main thread: the backend's own interrupt path restores and verifies stock. If the host itself is killed, the independent watchdog process rolls back |
+| `pages/` | Monitor, History, Benchmarks, Optimize (guided and advanced), Curve, Profiles, Stability, Diagnostics |
+
+Closing the window while a job runs asks first, sends the stop request and
+waits up to 120 s for the backend to finish its rollback.
+
+### Stop requests in the backend
+
+A stop arrives as `KeyboardInterrupt` at an arbitrary point. The rules that
+make it safe wherever it lands:
+
+- **Native commands are never killed by a stop.** `Nvoc._run` keeps waiting
+  for a running NVOC command (bounded by the 8 s command timeout, after which
+  it is killed as before) and raises the stop afterwards. Killing NVOC could
+  interrupt a driver write.
+- **A rollback in progress is finished.** A stop inside
+  `HardwareSession.rollback` or `final_rollback` restarts the rollback,
+  verifies stock and only then propagates. The trial is journaled in its
+  terminal state and the watchdog disarmed before the stop leaves
+  `trial()`. A second stop during the same rollback latches the emergency
+  stop (stock is then unverified).
+- **The job host forwards only the first stop**, so pressing Stop again in the
+  GUI cannot turn a clean stop into a latch.
+- A gate interrupted in any way (stop, kill) has already revoked the previous
+  pass: its journal row is written, unpassed, before the first trial.
+
+`tests/test_stop_points.py` places a stop at each of these points against the
+emulator.
+
+A **simulated session** (the default) pairs a simulated telemetry device with
+the test-only NVOC emulator (`oc_optimize/emulator`): jobs run the real
+backend against the emulator, journal to their own database and lock folder,
+and every record is labelled `EMULATED`. They can never reach a physical GPU.
+
+### Frozen Windows bundle
+
+`packaging/oc-optimize.spec` builds three programs over one shared runtime in
+`oc-optimize\`: `OC Optimize.exe` (windowed), `oc-optimize-host.exe`
+(console) and `oc-optimize.exe` (CLI). The GUI starts the console host with
+`CREATE_NO_WINDOW`, so the host owns a hidden console that NVOC, the
+stressor, memtest_vulkan and the watchdog share (no flashing windows, and
+memtest_vulkan's Ctrl+Break stop works). The GUI's own read-only NVOC calls
+use `CREATE_NO_WINDOW`. The emulator's tools run through the host
+(`--emulator-tool`) because a frozen app has no Python interpreter. The app
+finds `native\` and `local\` beside its `oc-optimize\` folder.
 
 ## Failure taxonomy
 

@@ -6,3 +6,9 @@ docs/windows-validation.md
 docs/architecture.md
 docs/upstream-audit.md
 scripts/install.ps1
+docs/hardware-compatibility.md
+docs/install.md
+docs/tester-guide.md
+docs/validation-program.md
+docs/RELEASE_NOTES_0.2.0-alpha.1.md
+scripts/uninstall.ps1
