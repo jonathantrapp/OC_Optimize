@@ -25,7 +25,10 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 import gpu  # noqa: E402  (the same module the emulator scripts import)
 
-PREFIX = (sys.executable, "-I", "-S")
+# In the frozen Windows app there is no Python interpreter: the app's console
+# host runs the emulator scripts itself (``--emulator-tool SCRIPT``; the scripts
+# ship as plain files next to this module).
+PREFIX = (sys.executable, "--emulator-tool") if getattr(sys, "frozen", False) else (sys.executable, "-I", "-S")
 NVOC = HERE / "fake_nvoc.py"
 STRESSOR = HERE / "fake_stressor.py"
 MEMTEST = HERE / "fake_memtest.py"

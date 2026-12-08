@@ -36,8 +36,17 @@ def _detach_stdin():
     """
     private = os.dup(0)  # non-inheritable
     null = os.open(os.devnull, os.O_RDONLY)
-    os.dup2(null, 0)  # also updates the Win32 standard input handle
+    os.dup2(null, 0)
     os.close(null)
+    if os.name == "nt":
+        # The C runtime updates the Win32 standard input handle on dup2 only
+        # in some builds (not in the frozen app's). Set it explicitly: a stale
+        # handle makes every child start fail with WinError 6 once its value
+        # is closed or reused.
+        import ctypes
+        import msvcrt
+
+        ctypes.windll.kernel32.SetStdHandle(-10, msvcrt.get_osfhandle(0))  # STD_INPUT_HANDLE
     sys.stdin = open(0, encoding="utf-8", errors="replace", closefd=False)
     return open(private, encoding="utf-8", errors="replace")
 
@@ -97,13 +106,22 @@ def main(argv=None):
     backend = argv[split + 1:]
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
-            stream.reconfigure(errors="replace", line_buffering=True)
+            # The GUI decodes UTF-8 (a pipe would otherwise get the ANSI code
+            # page, and "°C" would arrive as a replacement character).
+            stream.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
     threading.Thread(target=_watch_stdin, args=(_detach_stdin(),), name="stop-listener", daemon=True).start()
-    if host.emulated:
-        return run_emulated(host.emulated, backend)
-    from oc_optimize.__main__ import main as backend_main
+    try:
+        if host.emulated:
+            return run_emulated(host.emulated, backend)
+        from oc_optimize.__main__ import main as backend_main
 
-    return backend_main(backend)
+        return backend_main(backend)
+    except KeyboardInterrupt:
+        # A stop that lands outside the backend's own handlers (while it is
+        # still importing, say): nothing was written, or the backend's
+        # cleanup has already run on the way out.
+        print("Interrupted", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":

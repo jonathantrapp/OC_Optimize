@@ -411,14 +411,21 @@ class EmulatedJobTests(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
         self.dir = Path(self.folder.name)
-        self.env = dict(os.environ, PYTHONPATH=str(ROOT), **{SCALE_ENV: ".02"})
+        # A frozen bundle starts each emulator tool in ~0.2 s instead of
+        # ~0.05 s; at .02 the shortest scaled reference (0.6 s) would get too
+        # few P0 samples, so the frozen run uses the GUI's own demo scale.
+        scale = ".1" if os.environ.get("OC_OPTIMIZE_FROZEN_HOST") else ".02"
+        self.env = dict(os.environ, PYTHONPATH=str(ROOT), **{SCALE_ENV: scale})
 
     def tearDown(self):
         self.folder.cleanup()
 
     def host(self, *argv):
-        command = [sys.executable, "-m", "oc_optimize_gui.jobhost", "--emulated", str(self.dir), "--",
-                   "--db", str(self.dir / "emulated.sqlite3"), *argv]
+        # OC_OPTIMIZE_FROZEN_HOST=...\oc-optimize-host.exe runs the same jobs
+        # through a built Windows bundle (packaging/build-windows.ps1).
+        frozen = os.environ.get("OC_OPTIMIZE_FROZEN_HOST")
+        base = [frozen, "--jobhost"] if frozen else [sys.executable, "-m", "oc_optimize_gui.jobhost"]
+        command = [*base, "--emulated", str(self.dir), "--", "--db", str(self.dir / "emulated.sqlite3"), *argv]
         return subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, encoding="utf-8", errors="replace", env=self.env, cwd=str(ROOT))
 
@@ -452,6 +459,25 @@ class EmulatedJobTests(unittest.TestCase):
             self.assertEqual(scan.returncode, 130, f"{how}: {out[-1500:]}")
             self.assertIn("restores stock", out)
             self.assert_stock()
+
+        # 3) The thermal stop: the emulated board overheats under load; the
+        # trial stops at the 78 °C threshold and the board is left at stock.
+        from oc_optimize.emulator.support import Emulator
+
+        emulator = Emulator.persistent(self.dir)
+        try:
+            emulator.update(faults={"overheat": True})
+        finally:
+            emulator.close()  # restores the environment variables it set
+        trial = self.host("hardware-trial", "--gpu", GPU, "--supervised", "--domain", "core", "--offset-mhz", "30",
+                          "--seconds", "10", "--out", str(self.dir / "trial.json"))
+        out = trial.stdout.read()  # stdin stays open: closing it means the GUI went away
+        trial.wait(timeout=600)
+        trial.stdin.close()
+        # The stock reference already overheats, so nothing is ever offset.
+        self.assertIn("78 °C stop threshold", out)  # also: UTF-8 end to end
+        self.assertNotEqual(trial.returncode, 0)
+        self.assert_stock()
 
     def wait_for_screening(self, scan):
         deadline = time.monotonic() + 300

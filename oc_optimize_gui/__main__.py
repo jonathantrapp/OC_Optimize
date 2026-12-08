@@ -99,6 +99,14 @@ def main(argv=None):
         from .jobhost import main as host_main
 
         return host_main(rest)
+    if os.name == "nt":
+        import subprocess
+
+        import oc_optimize.nvoc
+
+        # The windowed app has no console: its read-only NVOC telemetry calls
+        # must not each open a console window.
+        oc_optimize.nvoc.SUBPROCESS_FLAGS = subprocess.CREATE_NO_WINDOW
     if args.render:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         fonts = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts"

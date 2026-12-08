@@ -112,8 +112,10 @@ def doctor(args):
         report["native"]["manifest_ok"] = check["ok"]
         report["native"]["problems"] = check["problems"]
         try:
+            from .nvoc import SUBPROCESS_FLAGS
+
             marker = subprocess.run([str(nvoc), "--oc-optimize-interface"], capture_output=True, text=True,
-                                    timeout=10, check=False).stdout.strip()
+                                    timeout=10, check=False, creationflags=SUBPROCESS_FLAGS).stdout.strip()
         except (OSError, subprocess.TimeoutExpired) as exc:
             marker = f"unavailable: {exc}"
         report["native"]["interface"] = marker

@@ -3,6 +3,7 @@ runner the GUI is bound to, and the safety state shown in the device bar."""
 
 import os
 import shutil
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -16,7 +17,11 @@ from .services.jobs import JobRunner
 from .services.journal import JournalReader
 from .services.telemetry import TelemetryBuffer, TelemetryPoller
 
-INSTALLED = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Programs" / "OC_Optimize"
+# The bundle root: the frozen app lives in <root>\oc-optimize\ next to
+# <root>\native\ and <root>\local\ (portable: wherever it was unpacked). From
+# source, the default install location.
+INSTALLED = (Path(sys.executable).resolve().parent.parent if getattr(sys, "frozen", False)
+             else Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Programs" / "OC_Optimize")
 EMULATED_GPU = "GPU-12345678-abcd-1234-abcd-1234567890ab"  # the emulator's fixed UUID
 
 

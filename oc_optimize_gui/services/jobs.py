@@ -24,6 +24,7 @@ WRITE_COMMANDS = {
     "hardware-integration-test", "hardware-vf-scan", "hardware-vram-scan", "hardware-validate-profile",
     "hardware-trial",
 }
+HOST_EXE = "oc-optimize-host.exe"
 # Commands that only write stock (zeros) or nothing.
 STOCK_COMMANDS = {"hardware-recover", "hardware-stock-test"}
 
@@ -80,7 +81,12 @@ class JobSpec:
 def host_command(spec):
     base = [sys.executable, "-m", "oc_optimize_gui.jobhost"]
     if getattr(sys, "frozen", False):
-        base = [sys.executable, "--jobhost"]
+        # The console-subsystem host next to the windowed app. Started with
+        # CREATE_NO_WINDOW it owns a hidden console, which its children
+        # (NVOC, the stressor, memtest_vulkan and the watchdog) share: no
+        # window flashes, and memtest_vulkan's Ctrl+Break stop works.
+        host = Path(sys.executable).with_name(HOST_EXE)
+        base = [str(host if host.is_file() else sys.executable), "--jobhost"]
     if spec.emulated_dir is not None:
         base += ["--emulated", str(spec.emulated_dir)]
     return [*base, "--", *spec.argv]

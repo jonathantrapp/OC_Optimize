@@ -34,6 +34,10 @@ NATIVE_POINT_MHZ = (-600, 250)
 NATIVE_MAX_LOCK_MV = 1100
 CORE_STEP_MHZ = 15
 COMMAND_TIMEOUT_S = 8
+# Process-creation flags for NVOC calls. 0 (inherit the caller's console) for
+# the CLI and the job host; the windowed GUI sets CREATE_NO_WINDOW so its
+# 2 Hz read-only telemetry calls do not flash a console window each time.
+SUBPROCESS_FLAGS = 0
 
 
 def utc_now():
@@ -217,7 +221,7 @@ class Nvoc:
         try:
             result = subprocess.run(
                 command, capture_output=True, encoding="utf-8", errors="replace",
-                timeout=COMMAND_TIMEOUT_S, check=False, env=self.env,
+                timeout=COMMAND_TIMEOUT_S, check=False, env=self.env, creationflags=SUBPROCESS_FLAGS,
             )
         except subprocess.TimeoutExpired as exc:
             detail = _output_detail(exc.stdout, exc.stderr)
