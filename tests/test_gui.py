@@ -127,6 +127,25 @@ class ProvenanceAndDeviceTests(unittest.TestCase):
 
 @unittest.skipUnless(HAVE_QT, "PySide6 not installed")
 class JournalReaderTests(unittest.TestCase):
+    def test_documentation_renders_never_load_the_installed_apps_data(self):
+        from unittest.mock import patch
+
+        from oc_optimize_gui import __main__ as gui_main
+        from oc_optimize_gui import session as session_module
+
+        with tempfile.TemporaryDirectory() as folder:
+            installed = Path(folder) / "installed"
+            (installed / "local" / "profiles").mkdir(parents=True)
+            (installed / "local" / "windows.sqlite3").write_bytes(b"")
+            work = Path(folder) / "work"
+            with patch.object(session_module, "INSTALLED", installed), \
+                    patch.object(session_module, "Session", lambda device, **kw: kw):
+                normal = gui_main.build_session(gui_main.parse(["--work", str(work)])[0])
+                render = gui_main.build_session(gui_main.parse(["--work", str(work), "--render", folder])[0])
+        self.assertIn("Installed app journal (read-only)", normal["journals"])
+        self.assertEqual(list(render["journals"]), ["Emulated session journal"])
+        self.assertTrue(all(str(p).startswith(str(work)) for p in render["profile_dirs"]))
+
     def test_reader_summarizes_without_parsing_samples_and_is_read_only(self):
         from oc_optimize.hardware import journal
         from oc_optimize_gui.provenance import Provenance

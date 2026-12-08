@@ -46,7 +46,8 @@ def build_session(args):
         journals = {"Hardware journal": INSTALLED / "local" / "windows.sqlite3"}
         profiles = sorted(p for p in (INSTALLED / "local").glob("profiles*") if p.is_dir())
         return Session(device, work=args.work or data_dir(), journals=journals, profile_dirs=profiles)
-    return simulated_session(args.simulate or "rtx3070-fe", work=args.work)
+    # A render is for documentation: only the work folder, never the installed app's own journal or profiles.
+    return simulated_session(args.simulate or "rtx3070-fe", work=args.work, installed_data=not args.render)
 
 
 def render(window, app, session, out, seconds):

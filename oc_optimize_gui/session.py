@@ -174,17 +174,20 @@ class Session:
         self.device.close()
 
 
-def simulated_session(preset="rtx3070-fe", work=None):
+def simulated_session(preset="rtx3070-fe", work=None, installed_data=True):
+    """``installed_data=False`` keeps the session to ``work`` alone: no journal or
+    profiles of the installed app (used for documentation renders, which must
+    never show the user's own hardware history)."""
     work = Path(work or data_dir())
     emulated = work / "emulated"
     emulated.mkdir(parents=True, exist_ok=True)
     device = SimulatedDevice(uuid=EMULATED_GPU, preset=preset)
     journals = {"Emulated session journal": emulated / "emulated.sqlite3"}
     installed = INSTALLED / "local" / "windows.sqlite3"
-    if installed.is_file():
+    if installed_data and installed.is_file():
         journals["Installed app journal (read-only)"] = installed
     profiles = [emulated / "profiles"]
-    if (INSTALLED / "local").is_dir():
+    if installed_data and (INSTALLED / "local").is_dir():
         profiles += sorted(p for p in (INSTALLED / "local").glob("profiles*") if p.is_dir())
     return Session(device, work=work, journals=journals, profile_dirs=profiles, emulated_dir=emulated)
 
