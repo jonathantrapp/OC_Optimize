@@ -1,7 +1,9 @@
 """Administrator preflight: physical writes need elevation, nothing else does,
 and nothing runs before the check."""
 import os
+import tempfile
 import unittest
+from pathlib import Path
 from argparse import Namespace
 from types import SimpleNamespace
 from unittest import mock
@@ -12,9 +14,17 @@ from oc_optimize import campaigns, privilege  # noqa: E402
 from oc_optimize.emulator.support import Emulator  # noqa: E402
 
 
+SCRATCH = tempfile.TemporaryDirectory(prefix="oc-privilege-")
+
+
+def tearDownModule():
+    SCRATCH.cleanup()
+
+
 def physical_args(**values):
-    base = dict(db="unused.sqlite3", nvoc=None, stressor=None, gpu="GPU-00000000-0000-0000-0000-000000000000",
-                supervised=True, driver="617.42", out="unused.json", board_w=220, core_c=78, hotspot_c=93,
+    # Refused commands may still write their evidence file: keep it out of the working folder.
+    base = dict(db=str(Path(SCRATCH.name) / "unused.sqlite3"), nvoc=None, stressor=None, gpu="GPU-00000000-0000-0000-0000-000000000000",
+                supervised=True, driver="617.42", out=str(Path(SCRATCH.name) / "unused.json"), board_w=220, core_c=78, hotspot_c=93,
                 max_voltage_mv=1100, _platform_ok=True)
     base.update(values)
     return Namespace(**base)
