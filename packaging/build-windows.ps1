@@ -40,7 +40,12 @@ New-Item -ItemType Directory -Force $bundle | Out-Null
 
 # Reproducibility: fixed hash seed; timestamps in the zip come from the files.
 $env:PYTHONHASHSEED = '0'
-$env:SOURCE_DATE_EPOCH = (git -C $root log -1 --format=%ct 2>$null)
+# Reproducible timestamps: the caller's SOURCE_DATE_EPOCH, else the commit time.
+# A git-archive export has no history; never pass PyInstaller an empty value.
+if (-not $env:SOURCE_DATE_EPOCH) {
+    $epoch = git -C $root log -1 --format=%ct 2>$null
+    if ($LASTEXITCODE -eq 0 -and $epoch) { $env:SOURCE_DATE_EPOCH = $epoch } else { Remove-Item Env:SOURCE_DATE_EPOCH -ErrorAction SilentlyContinue }
+}
 
 Push-Location $root
 try {
