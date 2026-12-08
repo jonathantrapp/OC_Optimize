@@ -1,6 +1,7 @@
 """Main window: device bar, fault banner, navigation rail, pages, status bar
 (DESIGN.md 7)."""
 
+import functools
 import os
 import time
 
@@ -419,6 +420,24 @@ def _rss_mb():
         except Exception:
             return None
     import ctypes
+
+    try:
+        counters_type, get_info, current_process = _memory_api()
+    except OSError:
+        return None
+    counters = counters_type()
+    counters.cb = ctypes.sizeof(counters_type)
+    if get_info(current_process(), ctypes.byref(counters), counters.cb):
+        return counters.WorkingSetSize / (1024 * 1024)
+    return None
+
+
+@functools.lru_cache(maxsize=1)
+def _memory_api():
+    """The Windows memory-counter types, built once. Defining the Structure
+    (and its POINTER type, which ctypes caches forever) on every status-bar
+    update grew the app by about 10 MB an hour."""
+    import ctypes
     from ctypes import wintypes
 
     class Counters(ctypes.Structure):
@@ -428,15 +447,8 @@ def _rss_mb():
                     ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
                     ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
 
-    counters = Counters()
-    counters.cb = ctypes.sizeof(Counters)
-    try:
-        psapi = ctypes.WinDLL("psapi")
-        kernel = ctypes.WinDLL("kernel32")
-        kernel.GetCurrentProcess.restype = wintypes.HANDLE
-        psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
-        if psapi.GetProcessMemoryInfo(kernel.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
-            return counters.WorkingSetSize / (1024 * 1024)
-    except OSError:
-        return None
-    return None
+    psapi = ctypes.WinDLL("psapi")
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+    return Counters, psapi.GetProcessMemoryInfo, kernel.GetCurrentProcess

@@ -124,6 +124,21 @@ class ProvenanceAndDeviceTests(unittest.TestCase):
         self.assertEqual(levels.pop("rtx3070-fe"), "validated")
         self.assertEqual(set(levels.values()), {"read-only"})
 
+    @unittest.skipUnless(os.name == "nt", "Windows memory counters")
+    def test_resource_meter_does_not_grow_memory(self):
+        # 2026-12-08 soak: private memory grew ~10 MB/hour. _rss_mb defined a
+        # new ctypes Structure and POINTER type on every status-bar update, and
+        # ctypes caches pointer types forever.
+        import ctypes
+
+        from oc_optimize_gui.main_window import _rss_mb
+
+        self.assertGreater(_rss_mb(), 1)
+        before = len(ctypes._pointer_type_cache)
+        for _ in range(200):
+            _rss_mb()
+        self.assertEqual(len(ctypes._pointer_type_cache), before)
+
 
 @unittest.skipUnless(HAVE_QT, "PySide6 not installed")
 class JournalReaderTests(unittest.TestCase):
