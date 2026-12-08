@@ -136,13 +136,51 @@ class TelemetryValidationTests(unittest.TestCase):
         self.assertEqual(classify(KeyboardInterrupt()), "interrupted")
 
 
+class FakeProcess:
+    """Popen stand-in fed by a CompletedProcess or TimeoutExpired."""
+
+    def __init__(self, result):
+        self.result, self.returncode, self.killed = result, None, False
+
+    def communicate(self, timeout=None):
+        result = self.result
+        if isinstance(result, TimeoutExpired):
+            if not self.killed:
+                raise TimeoutExpired(result.cmd, result.timeout)
+            self.returncode = 1
+            decode = lambda b: b.decode() if isinstance(b, bytes) else (b or "")  # noqa: E731
+            return decode(result.output), decode(result.stderr)
+        self.returncode = result.returncode
+        return result.stdout, result.stderr
+
+    def kill(self):
+        self.killed = True
+
+
+def patch_nvoc_run(case):
+    """Nvoc._run uses Popen; tests script it through a ``run``-shaped mock whose
+    call_args, side_effect and return_value behave like subprocess.run's."""
+    from unittest.mock import MagicMock
+
+    run = MagicMock()
+
+    def popen(*args, **kwargs):
+        try:
+            return FakeProcess(run(*args, **kwargs))
+        except TimeoutExpired as exc:
+            return FakeProcess(exc)
+
+    patcher = patch("oc_optimize.nvoc.subprocess.Popen", side_effect=popen)
+    patcher.start()
+    case.addCleanup(patcher.stop)
+    return run
+
+
 class NvocAdapterTests(unittest.TestCase):
     def nvoc(self, folder, responses, **kwargs):
         path = Path(folder) / "nvoc-cli.exe"
         path.touch()
-        run = patch("oc_optimize.nvoc.subprocess.run")
-        mock = run.start()
-        self.addCleanup(run.stop)
+        mock = patch_nvoc_run(self)
         mock.side_effect = [CompletedProcess([], 0, INTERFACE, ""),
                             *[CompletedProcess([], 0, r, "") for r in responses]]
         return Nvoc(path, GPU, **kwargs), mock
@@ -171,7 +209,8 @@ class NvocAdapterTests(unittest.TestCase):
                 self.assertIn("stderr: stderr explanation", str(caught.exception))
 
     def test_previous_interface_is_rejected(self):
-        with tempfile.TemporaryDirectory() as folder, patch("oc_optimize.nvoc.subprocess.run") as run:
+        with tempfile.TemporaryDirectory() as folder:
+            run = patch_nvoc_run(self)
             path = Path(folder) / "nvoc-cli.exe"
             path.touch()
             run.return_value = CompletedProcess([], 0, "oc-optimize-nvoc/2 " + INTERFACE.split()[1], "")
@@ -236,7 +275,8 @@ class NvocAdapterTests(unittest.TestCase):
     def test_nvoc_timeout_is_a_control_failure(self):
         import subprocess
 
-        with tempfile.TemporaryDirectory() as folder, patch("oc_optimize.nvoc.subprocess.run") as run:
+        with tempfile.TemporaryDirectory() as folder:
+            run = patch_nvoc_run(self)
             path = Path(folder) / "nvoc-cli.exe"
             path.touch()
             run.side_effect = [CompletedProcess([], 0, INTERFACE, ""), subprocess.TimeoutExpired("x", 8)]

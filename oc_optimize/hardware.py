@@ -687,8 +687,23 @@ class HardwareSession:
                 record["fault"] = f"{type(exc).__name__}: {exc}"
         finally:
             record.setdefault("fault", None)
-            self.rollback(record, spec, cursor)
+            stop = None
+            try:
+                self.rollback(record, spec, cursor)
+            except KeyboardInterrupt as exc:
+                # rollback() re-raises a stop only after it completed and
+                # verified stock. The trial's own result stands; finish the
+                # bookkeeping (disarm, terminal journal state) before stopping,
+                # or the armed watchdog would latch on the controller's exit
+                # and the trial would stay pending.
+                stop = exc
+                record["stopped_during_rollback"] = True
         self.watchdog.disarm()
+        if stop is not None:
+            state = {"passed": "completed", "unstable": "rejected", "driver_reset": "rejected",
+                     "inconclusive": "inconclusive", "limit": "inconclusive"}.get(record["outcome"], "aborted")
+            write_record(self.db, record, state)
+            raise stop
         if spec.experimental and record["outcome"] in ("unstable", "driver_reset"):
             try:
                 self.clean_baseline(record)
@@ -951,25 +966,45 @@ class HardwareSession:
 
     # ----- recovery -------------------------------------------------------------------------
     def rollback(self, record, spec, cursor):
-        try:
-            if record["attempted"] or spec.experimental:
-                warnings = restore_all(self.driver)
-                if warnings:
-                    record["rollback_warnings"] = warnings
-            verify_stock(self.driver, self.baseline, self.envelope)
-            record["rollback_verified_at"] = utc_now()
-        except BaseException as exc:
-            record["rollback_fault"] = str(exc) or type(exc).__name__
-            record["pre_rollback_outcome"] = record.get("outcome")
-            record["outcome"] = "control_failure"
-            self.latch(f"rollback unverified: {record['rollback_fault']}", record["id"])
-            write_record(self.db, record, "pending")
-            log_event(self.db, record["id"], "controller", f"rollback unverified: {record['rollback_fault']}")
-            raise ControlFailure(f"Hardware rollback is unverified for trial {record['id']} "
-                                 f"({record.get('phase')}, {spec.workloads}). "
-                                 f"Original outcome: {record['pre_rollback_outcome']}; fault: {record.get('fault')}. "
-                                 f"Rollback: {record['rollback_fault']}. Stop workloads and run hardware-recover "
-                                 "using the same database.") from exc
+        # A stop request (KeyboardInterrupt) that lands while a rollback is
+        # running would otherwise leave it unverified. Finish the rollback
+        # (restore and verify again from the start) and then honour the stop.
+        # A second interrupt, or any other fault, is handled as before:
+        # latch, leave the trial pending, require hardware-recover.
+        stop = None
+        while True:
+            try:
+                if record["attempted"] or spec.experimental or stop is not None:
+                    warnings = restore_all(self.driver)
+                    if warnings:
+                        record["rollback_warnings"] = warnings
+                verify_stock(self.driver, self.baseline, self.envelope)
+                record["rollback_verified_at"] = utc_now()
+                break
+            except KeyboardInterrupt as exc:
+                if stop is not None:
+                    self._rollback_failed(record, spec, exc)
+                stop = exc
+                record["rollback_interrupted"] = True
+                log_event(self.db, record["id"], "controller", "stop requested during rollback; finishing the rollback")
+            except BaseException as exc:
+                self._rollback_failed(record, spec, exc)
+        if stop is not None:
+            raise stop
+
+    def _rollback_failed(self, record, spec, exc):
+        """Latch, journal the trial as pending and stop the campaign."""
+        record["rollback_fault"] = str(exc) or type(exc).__name__
+        record["pre_rollback_outcome"] = record.get("outcome")
+        record["outcome"] = "control_failure"
+        self.latch(f"rollback unverified: {record['rollback_fault']}", record["id"])
+        write_record(self.db, record, "pending")
+        log_event(self.db, record["id"], "controller", f"rollback unverified: {record['rollback_fault']}")
+        raise ControlFailure(f"Hardware rollback is unverified for trial {record['id']} "
+                             f"({record.get('phase')}, {spec.workloads}). "
+                             f"Original outcome: {record['pre_rollback_outcome']}; fault: {record.get('fault')}. "
+                             f"Rollback: {record['rollback_fault']}. Stop workloads and run hardware-recover "
+                             "using the same database.") from exc
 
     def clean_baseline(self, record):
         """After a recoverable failure: verified stock readback plus a stock
@@ -1006,8 +1041,37 @@ class HardwareSession:
 def final_rollback(db, driver, envelope=None):
     """End of every supervised command: verify stock; if anything is left,
     zero it and verify again. Returns None, or the reason stock could not be
-    verified (the emergency stop is then latched)."""
+    verified (the emergency stop is then latched).
+
+    A stop request (KeyboardInterrupt) during the final rollback does not
+    abandon it: the rollback is restarted and completed, then the stop is
+    re-raised. A second stop latches the emergency stop before propagating,
+    so an interrupted final rollback never ends with stock unverified and
+    nothing latched."""
+    stop = None
+    while True:
+        try:
+            reason = _final_rollback_once(db, driver, envelope, force=stop is not None)
+            break
+        except KeyboardInterrupt as exc:
+            if stop is not None:
+                reason = "final rollback unverified: interrupted twice"
+                arbiter = getattr(driver, "arbiter", None)
+                if arbiter is not None:
+                    arbiter.latch(reason, None, source="controller")
+                log_event(db, None, "controller", reason)
+                raise
+            stop = exc
+            log_event(db, None, "controller", "stop requested during final rollback; finishing the rollback")
+    if stop is not None:
+        raise stop
+    return reason
+
+
+def _final_rollback_once(db, driver, envelope, force=False):
     try:
+        if force:
+            raise ScanError("restarted after a stop request")
         verify_stock(driver, envelope=envelope)
         return None
     except ScanError as first:

@@ -219,15 +219,32 @@ class Nvoc:
         command = [*self.prefix, str(self.binary), *args]
         display = subprocess.list2cmdline(command)
         try:
-            result = subprocess.run(
-                command, capture_output=True, encoding="utf-8", errors="replace",
-                timeout=COMMAND_TIMEOUT_S, check=False, env=self.env, creationflags=SUBPROCESS_FLAGS,
+            process = subprocess.Popen(
+                command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
+                env=self.env, creationflags=SUBPROCESS_FLAGS,
             )
-        except subprocess.TimeoutExpired as exc:
-            detail = _output_detail(exc.stdout, exc.stderr)
-            raise ControlFailure(f"NVOC watchdog timeout: {display}\n{detail}") from exc
         except OSError as exc:
             raise ControlFailure(f"NVOC could not be started: {display}\n{exc}") from exc
+        # A stop request arrives as KeyboardInterrupt. subprocess.run would
+        # answer it by terminating NVOC, possibly in the middle of a driver
+        # write (and, under the emulator, while it holds the state lock). Let
+        # the command finish - still bounded by the watchdog timeout - and
+        # deliver the stop afterwards.
+        stop = None
+        deadline = time.monotonic() + COMMAND_TIMEOUT_S
+        while True:
+            try:
+                stdout, stderr = process.communicate(timeout=max(0.0, deadline - time.monotonic()))
+                break
+            except KeyboardInterrupt as exc:
+                stop = exc
+            except subprocess.TimeoutExpired:
+                process.kill()
+                stdout, stderr = process.communicate()
+                raise ControlFailure(f"NVOC watchdog timeout: {display}\n{_output_detail(stdout, stderr)}") from None
+        if stop is not None:
+            raise stop
+        result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
         if result.returncode:
             detail = _output_detail(result.stdout, result.stderr)
             raise ControlFailure(f"NVOC command failed ({result.returncode}): {display}\n{detail}")

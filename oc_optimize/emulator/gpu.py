@@ -51,10 +51,20 @@ class State:
         while True:
             try:
                 self.fd = os.open(self.lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(self.fd, str(os.getpid()).encode())
                 break
             except (FileExistsError, PermissionError):
                 # Windows reports a lock file that is pending deletion as
                 # PermissionError rather than FileExistsError.
+                if _stale(self.lock):
+                    # The holder was killed (watchdog timeout, killed job
+                    # host). State writes are atomic replaces, so the file
+                    # holds a complete state either way.
+                    try:
+                        os.unlink(self.lock)
+                    except OSError:
+                        pass
+                    continue
                 if time.monotonic() > deadline:
                     raise TimeoutError("emulator state lock") from None
                 time.sleep(.002)
@@ -67,6 +77,15 @@ class State:
         _retry(lambda: os.replace(temp, self.path))
         os.close(self.fd)
         _retry(lambda: os.unlink(self.lock))
+
+
+def _stale(lock):
+    """True when the lock file names a process that no longer runs."""
+    try:
+        pid = int(lock.read_text() or 0)
+    except (OSError, ValueError):
+        return False
+    return pid > 0 and not alive(pid)
 
 
 def _retry(action, seconds=5):
