@@ -52,6 +52,8 @@ TEXT_RX = {
         r"([^\\/\s\"'<>|*?:]{1,40})(?=[\\/])"
     ),
     "gpu_uuid": re.compile(r"GPU-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"),
+    # A shortened UUID ("GPU-1234abcd…") still identifies the card to anyone holding the full one.
+    "gpu_uuid_fragment": re.compile(r"GPU-[0-9a-fA-F]{8}(?![0-9a-fA-F]|-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-)"),
     "mac_address": re.compile(r"(?<![0-9A-Fa-f:-])(?:[0-9A-Fa-f]{2}([:-]))(?:[0-9A-Fa-f]{2}\1){4}[0-9A-Fa-f]{2}(?![0-9A-Fa-f:-])"),
     "windows_sid": re.compile(r"S-1-5-21-\d{6,10}-\d{6,10}-\d{6,10}(?:-\d+)?"),
     "personal_email": re.compile(
@@ -124,7 +126,7 @@ def scan_text(text: str, where: str, kinds=tuple(TEXT_RX)) -> list[Finding]:
                 name = m.group(1).strip().lower()
                 if name in GENERIC_HOME or name.startswith(("%", "$", "<", "{")):
                     continue
-            elif kind == "gpu_uuid" and synthetic_uuid(value):
+            elif kind in ("gpu_uuid", "gpu_uuid_fragment") and synthetic_uuid(value):
                 continue
             elif kind == "mac_address":
                 octets = re.split(r"[:-]", value.lower())

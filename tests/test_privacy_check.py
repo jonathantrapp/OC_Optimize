@@ -29,6 +29,14 @@ class SyntheticUuidTests(unittest.TestCase):
         self.assertFalse(pc.synthetic_uuid(value))
         self.assertEqual(kinds(pc.scan_text(f"uuid = '{value}'", "x.py")), ["gpu_uuid"])
 
+    def test_shortened_uuid_is_flagged_once(self):
+        self.assertEqual(kinds(pc.scan_text(f'Source GPU: GPU-{0x3F2A9C1B:08x}…', 'a.md')), ['gpu_uuid_fragment'])
+        self.assertEqual(kinds(pc.scan_text(f'GPU-{0x3F2A9C1B:08x} ', 'a.md')), ['gpu_uuid_fragment'])
+        full = f"GPU-{uuid.UUID(int=0x3F2A9C1B7E4D4A0F8B6C2D9E1F0A7B35)}"
+        self.assertEqual(kinds(pc.scan_text(full, 'a.md')), ['gpu_uuid'])
+        for harmless in ('GPU-00000000', 'GPU-12345678…', 'GPU-xxxxxxxx…'):
+            self.assertEqual(pc.scan_text(harmless, 'a.md'), [], harmless)
+
 
 class TextTests(unittest.TestCase):
     def test_home_paths(self):
