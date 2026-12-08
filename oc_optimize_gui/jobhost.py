@@ -76,7 +76,7 @@ def run_emulated(state_dir, argv):
     from oc_optimize.emulator import support
 
     args = cli.parser().parse_args(argv)
-    if args.command not in cli.HARDWARE:
+    if args.command not in cli.HARDWARE and args.command != "diagnostic-export":
         return cli.main(argv)
     scale = os.environ.get("OC_OPTIMIZE_EMULATOR_TIME_SCALE", support.DEMO_TIME_SCALE)
     emulator = support.Emulator.persistent(Path(state_dir), time_scale=scale)
@@ -84,7 +84,12 @@ def run_emulated(state_dir, argv):
         setattr(args, key, value)
     args.nvoc, args.stressor = support.NVOC, support.STRESSOR
     try:
-        getattr(campaigns, cli.HARDWARE[args.command])(args)
+        if args.command == "diagnostic-export":
+            from oc_optimize import diagnostics
+
+            diagnostics.command(args)
+        else:
+            getattr(campaigns, cli.HARDWARE[args.command])(args)
     except KeyboardInterrupt:
         print("Interrupted", file=sys.stderr)
         return 130

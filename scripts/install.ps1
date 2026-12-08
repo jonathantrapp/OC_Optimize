@@ -7,8 +7,13 @@ Visual Studio or CUDA toolkit installation is needed.
 Downloads oc-optimize-windows-x64.zip and SHA256SUMS from a GitHub release of
 this repository (or uses a local -Archive, for example a CI artifact), checks
 the archive hash, checks every file against the bundle manifest and verifies
-the patched NVOC interface marker. Nothing is registered to run at startup and
-no GPU setting is touched.
+the patched NVOC interface marker. It adds an "OC Optimize" Start Menu
+shortcut for the desktop app (skip with -NoShortcut). Nothing is registered to
+run at startup, nothing needs administrator rights and no GPU setting is
+touched.
+
+To uninstall, delete the destination folder (it also holds your journals and
+profiles under local\) and the Start Menu shortcut.
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.4.0
@@ -22,7 +27,8 @@ param(
     [Parameter(ParameterSetName = 'Archive', Mandatory = $true)][string]$Archive,
     [Parameter(ParameterSetName = 'Archive', Mandatory = $true)][string]$Sha256,
     [string]$Destination = (Join-Path $env:LOCALAPPDATA 'Programs\OC_Optimize'),
-    [switch]$AddToPath
+    [switch]$AddToPath,
+    [switch]$NoShortcut
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -78,8 +84,22 @@ try {
             [Environment]::SetEnvironmentVariable('Path', ($userPath.TrimEnd(';') + ';' + $Destination), 'User')
         }
     }
+    if (-not $NoShortcut) {
+        $app = Join-Path $Destination 'oc-optimize\OC Optimize.exe'
+        if (Test-Path $app) {
+            $programs = [Environment]::GetFolderPath('Programs')
+            $shell = New-Object -ComObject WScript.Shell
+            $link = $shell.CreateShortcut((Join-Path $programs 'OC Optimize.lnk'))
+            $link.TargetPath = $app
+            $link.WorkingDirectory = $Destination
+            $link.Description = 'OC Optimize: NVIDIA GPU telemetry and supervised tuning'
+            $link.Save()
+            Write-Host "Start Menu shortcut: OC Optimize"
+        }
+    }
     Write-Host "Installed to $Destination"
-    Write-Host "Run: `"$Destination\oc-optimize.cmd`" doctor"
+    Write-Host "Desktop app: `"$Destination\oc-optimize\OC Optimize.exe`""
+    Write-Host "Check the install: `"$Destination\oc-optimize.cmd`" doctor"
 } finally {
     Remove-Item -Recurse -Force $temp -ErrorAction SilentlyContinue
 }

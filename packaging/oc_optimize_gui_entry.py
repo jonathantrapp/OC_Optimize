@@ -22,6 +22,7 @@ def _bundled_modules():
     import oc_optimize.arbiter  # noqa: F401
     import oc_optimize.benchmark  # noqa: F401
     import oc_optimize.campaigns  # noqa: F401
+    import oc_optimize.diagnostics  # noqa: F401
     import oc_optimize.emulator.support  # noqa: F401
     import oc_optimize.history  # noqa: F401
     import oc_optimize.hwreport  # noqa: F401

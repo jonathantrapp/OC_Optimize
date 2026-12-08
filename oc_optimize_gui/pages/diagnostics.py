@@ -1,14 +1,15 @@
 """Diagnostics (Ctrl+8): safety state, recover, installation check, watchdog
-self-test, event log, environment."""
+self-test, diagnostic export, event log, environment."""
 
 import json
 import platform
 import sys
+from pathlib import Path
 
 from PySide6 import __version__ as pyside_version
 from PySide6.QtCore import Qt, qVersion
 from PySide6.QtGui import QStandardItem, QStandardItemModel
-from PySide6.QtWidgets import (QGridLayout, QHeaderView, QLabel, QMessageBox, QSplitter, QTableView, QVBoxLayout,
+from PySide6.QtWidgets import (QFileDialog, QGridLayout, QHeaderView, QLabel, QMessageBox, QSplitter, QTableView, QVBoxLayout,
                                QWidget)
 
 from .. import theme
@@ -72,6 +73,7 @@ class DiagnosticsPage(Page):
     def __init__(self, session, window=None):
         super().__init__(session, window)
         self.commands = Commands(session)
+        self._exported = None
         split = QSplitter(Qt.Orientation.Horizontal)
         left = QWidget()
         col = QVBoxLayout(left)
@@ -99,6 +101,11 @@ class DiagnosticsPage(Page):
         self.selftest_btn = self.result.add(
             "selftest", "Watchdog self-test", "Drills the watchdog and emergency-stop latch. No GPU access.",
             button("Run self-test", self._selftest, tip="Drills the watchdog process and the emergency-stop latch"))
+        self.export_btn = self.result.add(
+            "diagnostics", "Diagnostic export", "Sanitized read-only report for hardware testers. "
+            "No UUID, serial, user name or path.",
+            button("Export…", self._export, tip="diagnostic-export: identity class, support level, stock V/F "
+                                                 "table and idle telemetry, read-only"))
         tools.add(self.result)
         col.addWidget(tools)
 
@@ -138,7 +145,8 @@ class DiagnosticsPage(Page):
         rcol.addWidget(events, 3)
         console = Panel("Backend output").set_flush()
         console.body_layout.setContentsMargins(theme.SM, theme.SM, theme.SM, theme.SM)
-        self.console = JobConsole(session, filter_commands={"hardware-recover", "doctor", "self-test"})
+        self.console = JobConsole(session, filter_commands={"hardware-recover", "doctor", "self-test",
+                                                            "diagnostic-export"})
         console.add(self.console, 1)
         rcol.addWidget(console, 2)
         split.addWidget(right)
@@ -190,6 +198,8 @@ class DiagnosticsPage(Page):
                 continue
             ok = data.get("passed", data.get("native", {}).get("manifest_ok"))
             self.result.set(key, "passed" if ok else "failed", theme.current().ok if ok else theme.current().fault)
+        self.result.set("diagnostics", f"Saved {self._exported.name}" if self._exported and self._exported.is_file()
+                        else "Not run yet")
 
     def _show_state(self, state):
         if state.error:
@@ -220,6 +230,7 @@ class DiagnosticsPage(Page):
         self.recover_btn.setEnabled(recoverable)
         self.recover_btn.setToolTip("Restore and verify stock, clear the latch" if recoverable else
                                     (self.session.write_block_reason() or "A job is running"))
+        self.export_btn.setEnabled(not running)
         self.doctor_btn.setEnabled(not running)
         self.selftest_btn.setEnabled(not running)
 
@@ -231,6 +242,14 @@ class DiagnosticsPage(Page):
 
     def _selftest(self):
         self._run_tool(self.commands.selftest())
+
+    def _export(self):
+        default = self.session.work / "out" / "oc-optimize-diagnostics.json"
+        path, _ = QFileDialog.getSaveFileName(self, "Save diagnostic export", str(default), "JSON (*.json)")
+        if not path:
+            return
+        self._exported = Path(path)
+        self._run_tool(self.commands.diagnostic_export(self._exported))
 
     def _run_tool(self, spec):
         if self.session.runner.running:

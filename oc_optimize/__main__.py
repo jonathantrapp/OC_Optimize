@@ -51,6 +51,14 @@ def parser():
     selftest = commands.add_parser("self-test", help="GPU-free test of the watchdog process and emergency stop")
     selftest.add_argument("--json", type=Path)
 
+    diag = commands.add_parser("diagnostic-export",
+                               help="Sanitized read-only diagnostics of one GPU for validation reports")
+    diag.add_argument("--nvoc", type=Path, help="Defaults to the installed bundle")
+    diag.add_argument("--gpu", required=True, help="Exact NVIDIA GPU UUID (not included in the export)")
+    diag.add_argument("--driver", help="Driver version to classify against (default: the measured one)")
+    diag.add_argument("--samples", type=int, default=10, help="Idle telemetry samples, 0.5 s apart")
+    diag.add_argument("--out", type=Path, default=Path("oc-optimize-diagnostics.json"))
+
     estimate = commands.add_parser("estimate", help="Estimate hardware campaign trials and runtime")
     estimate.add_argument("--voltage-points", type=int, default=8)
     estimate.add_argument("--offset-min-mhz", type=int, default=-150)
@@ -192,6 +200,7 @@ TOOLS = {
     "doctor": ("native", "doctor"), "estimate": ("campaigns", "estimate_command"),
     "benchmark": ("benchmark", "command"), "hardware-report": ("hwreport", "command"),
     "import-3dmark": ("history", "import_3dmark_command"), "self-test": ("selftest", "command"),
+    "diagnostic-export": ("diagnostics", "command"),
 }
 
 

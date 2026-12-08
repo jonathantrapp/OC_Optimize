@@ -479,6 +479,22 @@ class EmulatedJobTests(unittest.TestCase):
         self.assertNotEqual(trial.returncode, 0)
         self.assert_stock()
 
+    def test_diagnostic_export_through_the_host_is_read_only_and_sanitized(self):
+        from oc_optimize.emulator.support import GPU
+
+        out = self.dir / "diag.json"
+        job = self.host("diagnostic-export", "--gpu", GPU, "--samples", "2", "--out", str(out))
+        text = job.stdout.read()
+        job.wait(timeout=300)
+        job.stdin.close()
+        self.assertEqual(job.returncode, 0, text[-1500:])
+        data = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual((data["mode"], data["support"]["level"]), ("EMULATED", "validated"))
+        self.assertNotIn(GPU[4:].lower(), out.read_text(encoding="utf-8").lower())
+        state = self.gpu_state()
+        self.assertEqual((state["offsets"], state["points"], state["lock"]), ({"core": 0, "memory": 0}, {}, None))
+        self.assertFalse((self.dir / "emulated.sqlite3").exists())  # nothing journaled: no session
+
     def wait_for_screening(self, scan):
         deadline = time.monotonic() + 300
         seen = []

@@ -126,6 +126,11 @@ class Commands:
                        ["--json", str(self.s.work / "out" / "selftest.json")], self.s.job_provenance,
                        emulated_dir=self.s.emulated_dir if self.s.simulated else None)
 
+    def diagnostic_export(self, out):
+        return JobSpec("Diagnostic export (read-only)", "diagnostic-export",
+                       ["--gpu", self.s.job_gpu, "--out", str(out)], self.s.job_provenance,
+                       emulated_dir=self.s.emulated_dir if self.s.simulated else None)
+
     def report(self, out):
         return JobSpec("Hardware report", "hardware-report", ["--out", str(out)], self.s.job_provenance,
                        db=self.s.job_journal(), emulated_dir=self.s.emulated_dir if self.s.simulated else None)
