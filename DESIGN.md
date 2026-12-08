@@ -75,7 +75,11 @@ Oscilloscope-derived and assigned to one quantity across every chart:
 Two traces of the same chart never share a color. Comparison series (benchmarks, A/B curves) use the first five trace colors in this order: clock, voltage, power, memory, temp.
 
 ### 3.4 Light theme
-`bg #E9ECEC`, `surface #F7F8F8`, `surface_alt #EEF0F1`, `surface_raised #E2E6E8`, `border #C5CCD0`, `grid #E1E5E7`, `text #15191B`, `text_dim #4C565B`, `text_faint #6E777C`, `accent #1C6FB0`, `ok #237A3B`, `warn #8A6100`, `fault #B3261E`. Trace colors are darkened 25 % in L*. The theme follows the Windows app mode on start and can be overridden in Settings.
+A cool paper scheme, not the grey 3D look of an older Windows utility: white working surfaces on a slightly blue-grey window, flat white controls with hairline borders, and a deeper blue for the accent so it still reads at small sizes.
+
+`bg #EEF1F3`, `surface #FFFFFF`, `surface_alt #F5F7F8`, `surface_raised #EAF0F5`, `border #D3D9DD`, `grid #E6EAED`, `screen #FBFCFD`, `text #101518`, `text_dim #465157`, `text_faint #5E686E`, `accent #1667A8`, `accent_dim #DCEAF6`, `accent_hover #1F78BF`, `ok #1F7536`, `warn #875F00`, `fault #B3261E`, `fault_bg #FBE4E2`.
+
+Two tokens exist so each theme can treat chrome differently. `title_bar` colors panel title strips and table headers. `control` colors button and input fills. In dark they equal `surface_alt`. In light they are white, so controls and headers read as part of the page rather than as raised grey slabs. Trace colors are darkened 25 % in L*. The theme follows the Windows app mode on start and can be overridden in Settings.
 
 ## 4. Data provenance
 
@@ -156,7 +160,7 @@ There are no pictorial icons in navigation, which is text only.
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Navigation rail:** 168 px. Brand header (mark, wordmark, version) on top, then text items in three groups with small non-selectable headers: **Observe** (Monitor, History, Benchmarks), **Tune** (Optimize, Curve, Profiles, Stability), **System** (Diagnostics). The active item gets an `accent_dim` background and a 2 px `accent` left bar. Ctrl+1…8 follow this order; each item's tooltip names its shortcut, and a "Shortcuts F1" link at the foot of the rail opens the full list (F1 or Ctrl+/).
+- **Navigation rail:** 168 px. Brand header (mark, wordmark, version) on top, then text items in three groups with small non-selectable headers: **Observe** (Monitor, History, Benchmarks), **Tune** (Optimize, Curve, Profiles, Stability), **System** (Diagnostics). The active item gets a rounded `accent_dim` tint and semibold text; there is no side bar (one-sided bars on boxes are banned by the craft floor). Ctrl+1…8 follow this order; each item's tooltip names its shortcut, and a "Shortcuts F1" link at the foot of the rail opens the full list (F1 or Ctrl+/).
 - **Device bar:** fixed at 32 px. Its contents follow the order of importance: GPU, support level, then safety state.
 - **Fault banner:** a full-width strip under the device bar, `fault_bg` with `fault` text and the ■ glyph. Shown while the e-stop is latched, a job failed, or telemetry is lost. It states what happened, the backend's exact message, and the next step. It can't be dismissed while the condition holds.
 - Minimum window size is 1100 × 680 DIP. Below 1280 px wide, side panels collapse under the main chart.
@@ -177,8 +181,14 @@ There are no pictorial icons in navigation, which is text only.
 | **Comparison plot** | Benchmarks. One row per configuration: mean as a dot, run range as a whisker, a dashed vertical baseline line and the delta in %. Dots, not bars: the axis does not start at zero, and a bar would exaggerate a 2 % difference. Fewer than three runs draw a hollow dot labelled "indicative". A configuration with a recorded driver reset is hatched in `fault`, drawn as a cross, labelled "unstable" and ranked last whatever its speed |
 | **Chart scales** | Axis floors come from the device (`Session.scales()`): clock from its stock V/F peak, power from its board limit, voltage from its envelope or stock table. Never another card's numbers. The plot area uses the `screen` token, a step darker (dark) or lighter (light) than `surface`. The provenance watermark sits top-left inside the plot, painted over the traces; limit labels move aside instead of overlapping it |
 | **Segmented control** | Two or three checkable buttons, `Segment` style, the checked one on `surface_raised` with an `accent` border. Used for Guided / Advanced |
-| **Step list** | Guided mode. Numbered 22 px squares: filled `accent` = current step, ✓ in `ok` = done, dashed `warn` = blocked, outline = later. Only the current step's button is Primary. A step never enables an action its Advanced equivalent would refuse |
-| **Progress** | 4 px flat bar in `accent` with a text percentage and an ETA. For any job over 10 s, show the remaining time from the backend `budget` estimate |
+| **Step list** | Guided mode. One `StepRow` per step, separated by 1 px rules. A 24 px number marker: filled `accent` = current, drawn check in `ok` = done, dashed `warn` = blocked, outline = later. The marker is backed by a text tag ("Next step", "Done", "Blocked"), and the current row also gets a `surface_raised` fill with a 1 px `accent` border, so the current action never depends on color alone. Only the current step's button is Primary. A step never enables an action its Advanced equivalent would refuse. Step titles say what is measured, not what is promised: "Test candidate stability", not "Prove a candidate is stable" (a pass is evidence under the tested workloads, not a guarantee) |
+| **Run status** | The job console. In Guided mode it sits in a side column and starts collapsed: state chip, Stop, a 6 px progress bar, "Elapsed mm:ss", "Remaining ~mm:ss (estimate)" from the backend budget, and the latest backend line as current activity. "Show output (N lines)" discloses the full log. A failed job opens the log itself so the reason is visible. Advanced mode shows the log expanded under the bounds |
+| **Progress** | 6 px flat bar in `accent` with elapsed and estimated remaining time. For any job over 10 s, show the remaining time from the backend `budget` estimate; past the estimate it says so instead of counting negative |
+| **Profile standing** | One ranked standing per profile, painted as glyph + word in the table and repeated as a sentence above the detail sheet: Daily candidate, Untested, Draft, Reference only, Invalid, Revoked / Failed validation, Unstable. Unstable (a driver reset in the evidence) and revoked outrank a daily-candidate tier in the file, so they can never read as a recommendation. The detail sheet separates three questions under headings: **Profile file** (schema validity from the backend's `check_profile`), **Hardware** (source GPU UUID, whether the curve applies to this card) and **Stability evidence** (holds, validation, revocations) |
+| **Benchmark scope** | Results are compared only inside one scope: GPU, power limit and session, picked in a toolbar. Each scope combo has an "All … (mixed, indicative)" entry that is flagged in the caveat line. A row that did not record a field drops out of a narrowed scope rather than being assumed equal. The clock metric from holds is labelled as clock, never as performance |
+| **Chart actions** | Every chart panel's title strip has a "Fit to data" / "Axis from zero" toggle and "Save PNG…". The PNG carries a footer naming the chart, the provenance and the GPU. Trace charts draw a legend (line sample + name, dashed where the trace is dashed); the comparison plot draws a legend for mean, indicative, range, baseline and unstable marks, and rows have tooltips with runs, range and power |
+| **Empty states** | Say why it is empty and what fills it ("No trials match these filters (0 of 41). Clear the search box…", "Waiting for the first telemetry sample from the GPU."), in `text_dim`, never `text_faint` |
+| **Scroll areas** | `FitScrollArea` pins content width to the viewport, so word-wrapped labels re-wrap instead of running under the vertical scrollbar |
 
 ## 9. Interaction
 
@@ -190,9 +200,9 @@ There are no pictorial icons in navigation, which is text only.
   - the provenance it will produce.
 
   Physical-GPU commands also require ticking "I am at the PC and supervising this run", which maps to the backend's `--supervised` flag. The GUI then starts the backend command. It never calls NVOC directly. The e-stop button is always enabled while a job runs and sends a termination request; the backend watchdog performs the rollback.
-- **Guided and Advanced:** Optimize opens in Guided mode (six plain-language steps: check the card, choose a goal, run the safety check, find the limits, prove a candidate, use it). Advanced shows every bound. Both views drive one controller and one console, so the confirmation dialog, supervision flag, gate and rollback are identical. The choice is remembered per data folder (`gui.ini`), not in the registry.
+- **Guided and Advanced:** Optimize opens in Guided mode (six plain-language steps: check the graphics card, choose a goal, run the safety check, find the card's limits, test candidate stability, use a tested profile). Advanced shows every bound. Both views drive one controller and one console, so the confirmation dialog, supervision flag, gate and rollback are identical. The choice is remembered per data folder (`gui.ini`), not in the registry.
 - **Read-only mode:** on an unsupported or unverified GPU, every write-capable control is hidden behind a disabled state with a reason, such as "Writes are disabled: GA102 is not a validated target (read-only support)". Monitoring, curve viewing, history and diagnostics stay fully functional. The Optimize bounds form is disabled too, and the safety-envelope panel says which stops are not characterized for that chip. Profiles and results recorded on a different GPU model are shown dimmed as "reference only" and cannot be exported or validated from that card.
-- **Errors:** messages state what failed, the backend's own reason verbatim, and what to do next ("Run Diagnostics → Recover"). Never show a bare "Error" or a stack trace. The details go behind a "Show details" disclosure.
+- **Errors:** `show_error` states what failed, why in plain words (`explain(exc)` maps permission, missing-file, locked-journal and bad-JSON cases), and what to do next ("Run Diagnostics → Recover"). The exception's exact text goes behind "Show Details…"; in tables and sheets it goes in the tooltip. Never show a bare "Error", a raw exception string or a stack trace in the main text.
 - **Motion:** none, except progress and the live chart scroll. No transitions between pages; the switch is instant.
 - **Undo:** curve edits keep an undo stack (Ctrl+Z / Ctrl+Y). Profiles are files and are never overwritten in place; a save creates a new version.
 
@@ -208,6 +218,7 @@ There are no pictorial icons in navigation, which is text only.
 ## 11. Performance budget
 
 - Idle with a simulated device: < 1 % CPU and < 150 MB RSS.
+  Measured 2026-12-07 (offscreen, 60 s windows): idle 0.16–0.31 % of one core, live Monitor 2.6 %, minimized 0.03 %; 89–93 MB working set.
 - Telemetry polls at 2 Hz on a worker thread. Charts repaint only when new data arrives or the window is visible, and pause while minimized.
 - History tables load lazily (paged `QAbstractTableModel`). The journal is opened read-only.
 - No timers run on hidden pages.

@@ -49,3 +49,16 @@ Suite → build (`D:\OC-Alpha7-build\build.ps1`) → install → VRAM scan with 
 - Pending user decision: rolling 1–2 s average for the board-power stop (a single 220.07 W sample stopped a hold). Not implemented.
 - Supervised work still open: memory sweep (+500…+1100), 850–925 mV fine sweep, Forza m45 vs Profile 5 (same session, DLSS 5 off), BeamNG. Plan: `D:\OC-work\TONIGHT_PLAN.md`.
 - Next version work happens on branch `dev/0.2` (multi-GPU capability model, PySide6 GUI `oc_optimize_gui`, `DESIGN.md`).
+
+## Update 2026-12-07 night (dev/0.2 GUI pass, no GPU writes, nothing pushed)
+- Branch `dev/0.2`, local commits only. Publishing is frozen until the privacy audit's remediation is approved.
+- GUI (`oc_optimize_gui`), on top of 6b988c5 / 4283359 (10-size ICO):
+  - Guided Optimize: step rows with number + text tag + outlined current row; titles say "Test candidate stability" (evidence, not a guarantee). The job console is a collapsible "Run status" column (elapsed, estimated remaining, current backend line); failures open it. Guided and Advanced share one controller, one console and the same `step_buttons` gating.
+  - Profiles: ranked standing (unstable/revoked never read as daily), full names, wrapped evidence, detail grouped into Profile file / Hardware (source GPU) / Stability evidence.
+  - Benchmarks: GPU / power-limit / session scope; clock metric labelled as clock; legend, row tooltips, axis-from-zero toggle, Save PNG.
+  - All charts: legends, fit/zero toggle, PNG export with provenance footer.
+  - Light theme redone (paper scheme; `title_bar` and `control` tokens). Plain-language errors (`show_error`, `explain`), teaching empty states, Diagnostics checks at natural width.
+- Backend test fix: `tests/test_emulator.py` VRAM scan `_time_scale` .01 → .03. At .01 a 40 s screen lasted 0.4 s, about 4 telemetry samples at 0.5 s, so the trailing P8 sample put P0 coverage at 75 % (< 80 %). It failed deterministically, also in isolation. The backend is unchanged.
+- Verification: 213 tests pass (783 s). Render matrix `D:\OC-work\gui-after2\matrix`, before/after `D:\OC-work\gui-after2\compare`, critique `docs/design/critique-2026-12-07-after.md` (33/40, was 23/40).
+- Open GUI items: chart trace toggling; unit-less Sheet rows align differently; Benchmarks caveat is long; the VALID seal uses a text check.
+- CPU/RAM (offscreen, simulated 3070, real 2 Hz poller, 60 s per scenario after a 10 s warm-up; excludes window composition): idle Diagnostics 0.31 % of one core / 88.7 MB, idle Profiles 0.16 % / 91.4 MB, Monitor live 2.58 % / 91.6 MB, Stability live chart 1.41 % / 92.6 MB, minimized 0.03 % / 92.8 MB. Budget (DESIGN.md §11): idle < 1 %, < 150 MB.
