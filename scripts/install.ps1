@@ -12,8 +12,9 @@ shortcut for the desktop app (skip with -NoShortcut). Nothing is registered to
 run at startup, nothing needs administrator rights and no GPU setting is
 touched.
 
-To uninstall, delete the destination folder (it also holds your journals and
-profiles under local\) and the Start Menu shortcut.
+To uninstall, run scripts\uninstall.ps1 from the installed folder. It removes
+the files this installer recorded, the shortcut and the PATH entry, and keeps
+your journals and profiles unless you pass -RemoveData.
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File install.ps1 -Version v0.4.0
@@ -28,7 +29,9 @@ param(
     [Parameter(ParameterSetName = 'Archive', Mandatory = $true)][string]$Sha256,
     [string]$Destination = (Join-Path $env:LOCALAPPDATA 'Programs\OC_Optimize'),
     [switch]$AddToPath,
-    [switch]$NoShortcut
+    [switch]$NoShortcut,
+    # Where the shortcut goes (default: the Start Menu Programs folder).
+    [string]$ShortcutFolder = [Environment]::GetFolderPath('Programs')
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -78,25 +81,40 @@ try {
         New-Item -ItemType Directory -Force $Destination | Out-Null
     }
     Copy-Item -Recurse -Force (Join-Path $staging '*') $Destination
+    $Destination = (Resolve-Path $Destination).Path
+    $stagingFull = (Get-Item -LiteralPath $staging).FullName.TrimEnd([char]92)
+    $record = [ordered]@{
+        product   = 'OC Optimize'
+        installed = (Get-Date).ToUniversalTime().ToString('o')
+        archive   = $actual
+        files     = @(Get-ChildItem -Recurse -File $stagingFull | ForEach-Object { $_.FullName.Substring($stagingFull.Length + 1) })
+        shortcut  = $null
+        path      = $false
+    }
     if ($AddToPath) {
         $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
         if (($userPath -split ';') -notcontains $Destination) {
             [Environment]::SetEnvironmentVariable('Path', ($userPath.TrimEnd(';') + ';' + $Destination), 'User')
+            $record.path = $true
         }
     }
     if (-not $NoShortcut) {
         $app = Join-Path $Destination 'oc-optimize\OC Optimize.exe'
         if (Test-Path $app) {
-            $programs = [Environment]::GetFolderPath('Programs')
+            New-Item -ItemType Directory -Force $ShortcutFolder | Out-Null
+            $linkPath = Join-Path $ShortcutFolder 'OC Optimize.lnk'
             $shell = New-Object -ComObject WScript.Shell
-            $link = $shell.CreateShortcut((Join-Path $programs 'OC Optimize.lnk'))
+            $link = $shell.CreateShortcut($linkPath)
             $link.TargetPath = $app
             $link.WorkingDirectory = $Destination
             $link.Description = 'OC Optimize: NVIDIA GPU telemetry and supervised tuning'
             $link.Save()
-            Write-Host "Start Menu shortcut: OC Optimize"
+            $record.shortcut = $linkPath
+            Write-Host "Shortcut: $linkPath"
         }
     }
+    # What uninstall.ps1 may remove: exactly these files, this shortcut, this PATH entry.
+    $record | ConvertTo-Json -Depth 3 | Set-Content -Encoding utf8 (Join-Path $Destination 'oc-optimize-install.json')
     Write-Host "Installed to $Destination"
     Write-Host "Desktop app: `"$Destination\oc-optimize\OC Optimize.exe`""
     Write-Host "Check the install: `"$Destination\oc-optimize.cmd`" doctor"
