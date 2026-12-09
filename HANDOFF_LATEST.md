@@ -1,5 +1,7 @@
 # OC Optimize — latest handoff (alpha.7 work, Claude takeover)
 
+> **Superseded.** Historical notes; the current status is in [HANDOFF_PROJECT_STATUS.md](HANDOFF_PROJECT_STATUS.md).
+
 ## State
 - Branch `release/alpha.7` (from `release/alpha.6`, 0b5351f), version 0.1.0-alpha.7. Native bundle unchanged (interface `oc-optimize-nvoc/3 4c05f97`, hashes as alpha.6).
 - Backup of DB + diagnostics before any change: `D:\OC-takeover-evidence\claude-takeover-20261206T045353Z` (integrity ok).

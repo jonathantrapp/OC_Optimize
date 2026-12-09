@@ -1,5 +1,7 @@
 # Alpha.5 stock rollback handoff
 
+> **Superseded.** Historical notes; the current status is in [HANDOFF_PROJECT_STATUS.md](HANDOFF_PROJECT_STATUS.md).
+
 Use [START_HERE.md](START_HERE.md) for the attended integration test. No experimental offsets or locks were applied to the physical card during this investigation.
 
 ## What failed

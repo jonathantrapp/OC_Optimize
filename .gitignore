@@ -34,6 +34,8 @@ hold_workloads.json
 *.jpeg
 *.webp
 *.bmp
+# Documentation renders: simulated session only, reviewed before commit
+!docs/screenshots/*.png
 !oc_optimize_gui/data/icons/*.png
 
 # Archives and binaries (release bundles are built by CI)

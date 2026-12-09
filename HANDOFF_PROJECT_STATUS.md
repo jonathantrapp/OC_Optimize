@@ -121,39 +121,33 @@ gate's own small underclocks and voltage lock); nothing raised clocks, voltage o
 | Final state | Stock, P8 idle, no latch, 0 pending trials. The after-GUI check reported "not OK" only because the app was still open |
 | Optional: kill the controller mid-trial | Not run |
 
-So the 0.2 build has now passed its gate and stop tests on the reference card. The release notes and
-README still say "no passing physical run yet" and need updating.
+So the 0.2 build has now passed its gate and stop tests on the reference card. The README, release
+notes, compatibility matrix and troubleshooting page record this (commit after `b844d2a`).
 
 ## 6. What's not done
 
-**Needs you:**
-1. Decide whether to publish 0.2.0-alpha.1 (push the branches, tag, release). Nothing is pushed yet.
-2. Run this once so CI workflow changes can be pushed:
-   ```powershell
-   gh auth refresh -h github.com -s workflow
-   ```
-3. Send the drafted GitHub Support request to purge the old commits GitHub keeps under
-   `refs/pull/1/head` (only GitHub Support can remove them).
-4. Optional supervised GPU work, fan at 100 %:
-   - the kill-controller test;
-   - a memory sweep (+500 to +1100);
-   - a fine voltage sweep at 850–925 mV, where power-limited games actually run;
-   - Forza m45 vs Profile 5 in the same session with DLSS 5 off;
-   - BeamNG.
-5. Cooling: better case airflow, or a repaste/pads, is your call. Without it, the stock stress
-   references sit right at the hotspot limit.
-6. Code signing (Windows shows a SmartScreen warning).
+**Done since this list was first written (2026-12-08):**
+- 0.2.0-alpha.1 published as a pre-release (tag `0.2.0-alpha.1` → `32b667f`, the validated RC#6 zip;
+  GitHub's asset digest matches `1402508d…`). `dev/0.2` pushed; CI green on `84736bd`.
+- GitHub CLI `workflow` scope granted (used for the push).
+- Gitleaks installed locally (8.30.1); CI also runs it.
+- `followup/rc-fixes` (= `32b667f`) and `followup/onboarding` integrated on top of `dev/0.2`.
+- Docs updated with the physical results.
+- Already in the code before this list: per-trial outcome lines in scans, 15 s hang grace on the
+  re-check, a clear message for an unreadable journal.
 
-**Software follow-ups:**
-- Update the release notes and README with section 5's results.
-- Merge `followup/rc-fixes` and `followup/onboarding` into `dev/0.2`.
-- Campaign CLI output: show a per-point outcome (for example "thermally inconclusive").
-- A hung stress tool costs two grace periods.
-- Friendlier message for a corrupted journal.
+**Needs you:**
+1. Approve publishing the docs and onboarding commits (push `dev/0.2`) and editing the release
+   description. A new binary needs a new version (0.2.0-alpha.2); see below.
+2. GitHub Support request to purge the old commits under `refs/pull/1/head`.
+3. Optional supervised GPU work, fan at 100 %: the controller-kill test; a memory sweep;
+   a fine voltage sweep at 850–925 mV; Forza m45 vs Profile 5 with DLSS 5 off; BeamNG.
+4. Cooling (case airflow, or repaste/pads) is your call.
+5. Code signing (SmartScreen warning).
+
+**Software follow-ups (0.2.0-alpha.2 or later):**
 - GUI: no setting for the temperature stops, so GUI jobs use 78 °C / 93 °C.
-- GUI: charts can't hide individual traces.
-- GUI: small layout nits (see the design critique).
-- Install and try Gitleaks locally (`winget install Gitleaks.Gitleaks`); CI already runs it.
+- GUI: charts can't hide individual traces; small layout nits (see the design critique).
 - Rolling 1–2 s average for the board-power stop (a single 220.07 W sample stopped a hold). Not decided.
 
 **Known limits** (by design or not yet possible):

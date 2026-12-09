@@ -2,9 +2,30 @@
 
 OC Optimize characterizes and tunes an NVIDIA GPU's voltage/frequency (V/F) curve and memory clock under supervision, built on a guarded build of [NVOC v0.3.1-alpha.1](https://github.com/Skyworks-Neo/nvoc/tree/v0.3.1-alpha.1). The target is a Windows 11 x64 RTX 3070 Founders Edition (GA104, Samsung 8 GB GDDR6) on NVIDIA driver 617.42.
 
-> **Status (0.2.0-alpha.1, pre-release).** This version adds a Windows desktop app and a portable build that needs no Python. Writes are possible on **one exact board**: an RTX 3070 Founders Edition on driver 617.42, supervised, after the integration gate passes on that card. Every other recognised NVIDIA GPU is **read-only** (monitoring, curve view, history, diagnostics). That is not universal NVIDIA support; see the [hardware compatibility matrix](docs/hardware-compatibility.md). The physical measurements come from 0.1.0-alpha.7 on one RTX 3070 FE ([release notes](docs/RELEASE_NOTES_alpha7.md)); this build was tested against the simulator and the GPU emulator only ([0.2.0-alpha.1 notes](docs/RELEASE_NOTES_0.2.0-alpha.1.md)). Results from a GPU are labelled `HARDWARE_MEASURED`; from the test-only emulator, `EMULATED`; from the simulator, `SIMULATED`.
+> **Status (0.2.0-alpha.1, pre-release).** This version adds a Windows desktop app and a portable build that needs no Python. Writes are possible on **one exact board**: an RTX 3070 Founders Edition on driver 617.42, supervised, after the integration gate passes on that card. Every other recognised NVIDIA GPU is **read-only** (monitoring, curve view, history, diagnostics). That is not universal NVIDIA support; see the [hardware compatibility matrix](docs/hardware-compatibility.md). On 2026-12-08 the published 0.2.0-alpha.1 build (RC#6, commit `32b667f`, zip SHA-256 `1402508d…`) passed a supervised physical validation on one RTX 3070 FE (driver 617.42): the integration gate, ordinary Stop and rollback tests, and the desktop app's safety check with a Stop and a full run. The deliberate controller-kill test was **not** run on this build. Tuning evidence (V/F and VRAM scans, game holds) exists for that one card only ([0.2.0-alpha.1 notes](docs/RELEASE_NOTES_0.2.0-alpha.1.md), [alpha.7 notes](docs/RELEASE_NOTES_alpha7.md)). Other GPU configurations have synthetic (simulated or emulated) evidence only. No software can guarantee that an overclock is stable or prevent every driver or system crash. Results from a GPU are labelled `HARDWARE_MEASURED`; from the test-only emulator, `EMULATED`; from the simulator, `SIMULATED`.
 
 ![Monitor page in a simulated session](docs/screenshots/01-monitor.png)
+
+## Why it exists
+
+Manual overclocking means guessing an offset, running a benchmark and hoping. OC Optimize measures instead: it tests the card one voltage step at a time under hard limits, records every trial, and builds profiles from what passed. Every write is bounded, journaled and rolled back to stock unless you keep the result. The goal is a repeatable, auditable tune for one card, not a one-click overclock for every card.
+
+## How it fits together
+
+```mermaid
+flowchart LR
+  GUI["Desktop app<br/>(PySide6, never writes)"] -- "job spec, stop line" --> Host["Job host<br/>(separate process)"]
+  CLI["CLI<br/>oc-optimize.exe"] --> Backend
+  Host --> Backend["Backend: gate, authorization,<br/>arbitration, journal, rollback"]
+  Backend -- "bounded commands" --> NVOC["Guarded NVOC<br/>(native, NVAPI)"]
+  Backend -- "heartbeat" --> WD["Watchdog process<br/>(own NVOC + journal)"]
+  WD -- "rollback on timeout or limit" --> NVOC
+  NVOC --> GPU[("NVIDIA GPU")]
+  Backend --> Journal[("SQLite journal")]
+  WD --> Journal
+```
+
+Details: [architecture](docs/architecture.md).
 
 ## Is it safe to try?
 

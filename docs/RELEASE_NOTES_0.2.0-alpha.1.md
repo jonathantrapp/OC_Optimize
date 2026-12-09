@@ -6,15 +6,33 @@ validated board: RTX 3070 Founders Edition (GA104, PCI 10DE:2484 /
 Every other recognised NVIDIA GPU is read-only. See the
 [hardware compatibility matrix](hardware-compatibility.md).
 
-**This build has not yet passed on a physical GPU.** Its automated testing used the
-simulator and the test-only NVOC emulator. The first supervised attempts on the reference
-card ran stock workloads only and found three prerequisites (below). The physical evidence for
-the validated board is from 0.1.0-alpha.7 ([notes](RELEASE_NOTES_alpha7.md)).
-The safety envelope, gate, watchdog and arbitration are unchanged since then.
-**Stop handling during native commands and rollbacks changed** (below): it was
-tested only against the emulator and must be part of the supervised physical
-validation. The gate must be re-run anyway, because it is bound to the app
-version.
+## Physical validation (2026-12-08)
+
+The published build (commit `32b667f`, zip SHA-256 `1402508d…`) was validated on one
+RTX 3070 FE, driver 617.42, with the owner at the PC. The only writes were underclocks
+(the gate's own small offsets and a −30 MHz trial); nothing raised clocks, voltage or power.
+
+| Check | Result |
+|---|---|
+| Integration gate, fan on automatic | Stopped by the hotspot stop during the **stock** Vulkan reference. The watchdog verified stock; `hardware-recover` cleared the latch |
+| Integration gate (CLI, hotspot stop raised to 95 °C with `--hotspot-c`), GPU fan at 100 % | **Passed** (hotspot peak 92.2 °C, 219 W) |
+| Stop during a workload | Passed: exit 130, trial rolled back, stock verified |
+| Stop near the rollback (3 tries) | All passed: exit 130, rollback verified. The logs do not prove a stop landed inside the rollback itself |
+| Desktop app: safety check with a Stop, then a full run | Passed; a Stop during the final rollback let the rollback finish, as designed |
+| Final state | Stock, idle, no emergency-stop latch, no pending trials |
+| Deliberate controller kill mid-trial | **Not run** on this build (covered by emulator tests only) |
+
+Limits of this evidence:
+- One card, one driver. Tuning evidence (V/F and VRAM scans, profile validation, game holds)
+  exists only for this RTX 3070 FE ([alpha.7 notes](RELEASE_NOTES_alpha7.md) and later runs).
+  Other GPU configurations have synthetic (simulated or emulated) evidence only.
+- **Cooling matters.** On this card the stock Vulkan reference reaches 92–95 °C hotspot; the gate
+  passed only with the GPU fan at 100 %. Expect the hotspot stop on warm or dusty cards.
+- **PCIe slot current.** At the stock 220 W limit this card drew up to about 6.0 A through the
+  slot's 12 V pins (specification 5.5 A); a 240 W test reached about 6.6 A. OC Optimize never
+  raises the power limit; the observation is why it should stay at stock.
+- No software can guarantee that an overclock is stable or prevent every driver reset or system
+  crash. Profiles are evidence that a card passed specific tests, not a guarantee.
 
 ## New
 
@@ -134,8 +152,8 @@ did not pass, and none of them wrote a non-stock value that stayed on the card:
 - The native bundle is unchanged (interface `oc-optimize-nvoc/3 4c05f97`).
 
 ## Known limitations
-- No passing physical-GPU run of this build yet (see above). Its gate, stop
-  and GUI checks on the reference card are pending.
+- Physical evidence is from one RTX 3070 FE on driver 617.42 (see above). The
+  deliberate controller-kill test was not run on this build.
 - Hardware writes need an elevated process (Run as administrator).
 - CUDA - Force P2 State must be Off for the gate and the VRAM scan. OC
   Optimize detects it but does not change it.
@@ -184,4 +202,5 @@ checks for every candidate:
 - Install and uninstall into a scratch folder with `scripts/install.ps1` and
   `scripts/uninstall.ps1`.
 
-No check involves a physical GPU.
+None of these automated checks involves a physical GPU; the supervised physical
+validation is recorded above.

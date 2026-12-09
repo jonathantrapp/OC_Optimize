@@ -59,6 +59,20 @@ emergency stop. Run `hardware-recover --supervised`, then let the card cool befo
 - Prefer better airflow or a cooler room to a higher limit. A higher stop limit does not make
   the card any cooler.
 
+### Hotspot stop at stock
+
+On the reference RTX 3070 FE, the stress tool's **stock** Vulkan reference reaches 92–95 °C
+hotspot with the fan on automatic, so the gate can stop before any write. The gate passed there
+only with the GPU fan at 100 % (for example in MSI Afterburner). Clean dust filters, improve case
+airflow, and let the card cool to idle before retrying. A card that needs a raised hotspot stop at
+stock has little thermal headroom for tuning.
+
+### PCIe slot power
+
+OC Optimize never changes the power limit. For reference: the reference card drew up to about
+6.0 A through the PCIe slot at its stock 220 W (the slot is specified for 5.5 A), and about 6.6 A
+in a 240 W test outside OC Optimize. Raising the power limit in other tools increases that load.
+
 ## Emergency stop latched / trial left pending
 
 The stop latches after a limit trip, a failed or unverified rollback, a lost controller (the
