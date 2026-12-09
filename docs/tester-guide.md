@@ -51,6 +51,34 @@ started with `--gpu GPU-...`): **Diagnostics → Export…**.
 
 The export takes about 10 seconds.
 
+**Please make two exports, from two different boots** (for example today and
+after the next restart). A card needs passing exports from two boots before
+it can move on (stage R). Each export carries a `boot-…` reference: a one-way
+hash, so it shows that two exports came from different boots without
+recording when the PC started.
+
+You can see what a maintainer will see before you send anything:
+
+```powershell
+.\oc-optimize.cmd compat-report diagnostics-1.json diagnostics-2.json
+```
+
+It checks six capability areas, each `pass`, `fail` or `missing`:
+
+| Area | What it looks at |
+|---|---|
+| `vf_topology` | the stock voltage/frequency table: enough points, ordered, on your architecture's clock grid |
+| `nvapi_controls` | clock offsets and voltage boost can be read and are at stock; the app's native files verified |
+| `memory_domains` | memory type, vendor, size and memory clock reported |
+| `effective_clock` | the *effective* clock (what the card really runs) and the target clock reported |
+| `sensors` | temperature, power, power limit and voltage in every sample (hotspot is noted if absent) |
+| `board_constraints` | a steady power limit, idle power below it, no emergency stop latched |
+
+A `fail` in `nvapi_controls` usually means another tuning tool still has an
+offset applied: reset it and export again. The report never makes a card
+writable, whatever it says; it only tells the maintainers whether the card
+is ready for the supervised stages.
+
 ## 5. Check what you are sending
 
 Open `diagnostics.json` in a text editor. It contains:

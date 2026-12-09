@@ -30,7 +30,7 @@ reset, no profile applied at startup).
 |---|---|---|
 | Identity and classification | `oc-optimize diagnostic-export --gpu <UUID>` | Identity fields readable; level `read-only` with reasons listed |
 | Native interface on this driver | `oc-optimize doctor` | `interface_ok: true`, manifest verified |
-| Graphics V/F table shape | export `vf_curve` | Non-decreasing default curve; voltages in 400–1,100 mV (or a documented other range); bin step matches the architecture table |
+| Graphics V/F table shape | export `vf_curve` | Non-decreasing default curve; table span plausible (300–1,300 mV; the validated RTX 3070 FE reports 450–1,237.5 mV) with at least 8 points at or below the 1,100 mV lock ceiling; bin step matches the architecture table |
 | Stock offsets and boost | export `offsets` | P0 core and memory offsets 0, voltage boost 0 % |
 | Idle telemetry completeness | export `telemetry` (10+ samples) | Core temperature, power draw, enforced limit, voltage and *effective* graphics clock all present and plausible; hotspot noted if present |
 | Power limit | export `telemetry.power_limit_w` | Matches the board's factory limit |
@@ -42,6 +42,16 @@ pseudonym groups them without revealing the UUID.
 
 **Exit:** a board identity is recorded as a *candidate* when every check
 passes on at least two exports from different boots.
+
+`oc-optimize compat-report <export> [<export> ...] [--json out.json]` applies
+these checks, grouped into six capability domains (V/F topology, NVAPI
+controls, memory domains, effective-clock telemetry, sensors, board
+constraints), groups exports by exact identity (pseudonym, chip, PCI IDs,
+memory, VBIOS, driver) and reports `candidate_ready` with its blockers.
+Different boots are told apart by the export's `system.boot_ref`. Emulated
+exports are assessed but never counted, and the report's `writes_enabled` is
+always `false`: it informs the maintainers' decision and changes nothing in
+the app.
 
 ## Stage S1: supervised idle probes (maintainer or trained tester)
 
