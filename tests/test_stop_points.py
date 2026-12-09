@@ -107,7 +107,37 @@ class StopPointCase(unittest.TestCase):
         states = [row[0] for row in session.db.execute("SELECT state FROM hardware_trial")]
         self.assertNotIn("pending", states)
         self.assertFalse(list((self.emu.path / "locks").glob("*.estop")))
-        self.assertFalse(self.emu.state.with_suffix(".lock").exists())
+        self.assert_lock_free()
+
+    def assert_lock_free(self):
+        """No process holds the emulator state lock. (The lock file itself
+        persists by design: the lock is an OS lock on it, never a deletion.)"""
+        handle = gpu._open_lock_file(self.emu.state.with_suffix(".lock"))
+        try:
+            self.assertTrue(gpu._try_lock(handle), "the emulator state lock is still held")
+            gpu._unlock(handle)
+        finally:
+            handle.close()
+
+    def hold_lock_in_child(self):
+        """A separate live process that holds the emulator state lock."""
+        import os
+        import subprocess
+        from pathlib import Path
+
+        root = str(Path(gpu.__file__).resolve().parents[2])
+        script = ("import sys,time;from oc_optimize.emulator import gpu;"
+                  "s=gpu.State(sys.argv[1]);s.__enter__();print('held',flush=True);time.sleep(600)")
+        child = subprocess.Popen([sys.executable, "-c", script, str(self.emu.state)], stdout=subprocess.PIPE,
+                                 text=True, cwd=root, env=os.environ | {"PYTHONPATH": root})
+
+        def stop():
+            child.kill()
+            child.wait()
+            child.stdout.close()
+        self.addCleanup(stop)
+        self.assertEqual(child.stdout.readline().strip(), "held")
+        return child
 
     def trial(self, session):
         return session.trial(TrialSpec("trial", "pstate", ("cuda@3",), 3, core_mhz=30))
@@ -243,7 +273,7 @@ class NativeCommandTests(StopPointCase):
         # The write ran to completion and released the emulator state lock.
         self.assertGreaterEqual(time.monotonic() - started, .9)
         self.assertEqual(self.emu.read()["offsets"]["core"], 15)
-        self.assertFalse(self.emu.state.with_suffix(".lock").exists())
+        self.assert_lock_free()
         final_rollback(session.db, session.driver, Envelope())
         self.assert_clean(session)
 
@@ -254,26 +284,33 @@ class NativeCommandTests(StopPointCase):
             session.driver.read("get-uuid")
 
     def test_a_lock_left_by_a_killed_process_is_recovered(self):
-        lock = self.emu.state.with_suffix(".lock")
-        import subprocess
-        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        child = self.hold_lock_in_child()
+        child.kill()
         child.wait()
-        lock.write_text(str(child.pid))  # holder is dead
         started = time.monotonic()
         with gpu.State(self.emu.state) as data:
             data["calls"] += 0
         self.assertLess(time.monotonic() - started, 2)
-        self.assertFalse(lock.exists())
+        self.assert_lock_free()
+
+    def test_a_leftover_lock_file_from_the_old_format_does_not_block(self):
+        import subprocess
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        child.wait()
+        self.emu.state.with_suffix(".lock").write_text(str(child.pid))  # pre-0.2.0-alpha.2 leftover
+        started = time.monotonic()
+        with gpu.State(self.emu.state) as data:
+            data["calls"] += 0
+        self.assertLess(time.monotonic() - started, 2)
+        self.assert_lock_free()
 
     def test_a_lock_held_by_a_live_process_is_respected(self):
-        lock = self.emu.state.with_suffix(".lock")
-        import os
-        lock.write_text(str(os.getpid()))
-        self.addCleanup(lambda: lock.unlink(missing_ok=True))
-        with patch.object(gpu.time, "monotonic", side_effect=[0, 0, 11, 11, 11]), \
-                patch.object(gpu.time, "sleep"), self.assertRaises(TimeoutError):
-            with gpu.State(self.emu.state):
+        self.hold_lock_in_child()
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            with gpu.State(self.emu.state, timeout=.5):
                 pass
+        self.assertGreaterEqual(time.monotonic() - started, .5)
 
 
 if __name__ == "__main__":

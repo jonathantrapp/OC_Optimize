@@ -10,8 +10,11 @@ returned.
 
 Windows: the process is created suspended, assigned to a job object (kill on
 close) and only then resumed, so no descendant can start outside the job.
-Ending it terminates the job and waits until the job reports no active
-processes. POSIX: the process leads a new session; ending it kills the process
+Ending it terminates the job, waits until the job reports no active processes
+*and* until every member process object is signalled: the job's count drops
+before Windows has closed the exiting process's handles (seen under load as a
+WinError 32 on the inherited log right after the count reached zero), while a
+process object is signalled only after its handle table is gone. POSIX: the process leads a new session; ending it kills the process
 group and waits until the group is empty.
 """
 
@@ -24,6 +27,9 @@ import time
 CREATE_SUSPENDED = 0x00000004
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 JobObjectBasicAccountingInformation = 1
+JobObjectBasicProcessIdList = 3
+SYNCHRONIZE = 0x00100000
+WAIT_OBJECT_0 = 0
 JobObjectExtendedLimitInformation = 9
 
 
@@ -62,7 +68,18 @@ def _kernel32():
     kernel32.QueryInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
                                                    ctypes.c_uint32, ctypes.c_void_p]
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.WaitForSingleObject.restype = ctypes.c_uint32
     return kernel32
+
+
+def _id_list(capacity):
+    class _List(ctypes.Structure):
+        _fields_ = [("NumberOfAssignedProcesses", ctypes.c_uint32), ("NumberOfProcessIdsInList", ctypes.c_uint32),
+                    ("ProcessIdList", ctypes.c_size_t * capacity)]
+    return _List()
 
 
 class ProcessTree:
@@ -72,6 +89,7 @@ class ProcessTree:
         self.process = process
         self.pid = process.pid
         self._job = job
+        self._members = {}   # pid -> SYNCHRONIZE handle of each job member seen (Windows)
 
     @classmethod
     def start(cls, command, *, creationflags=0, **popen_args):
@@ -136,6 +154,43 @@ class ProcessTree:
             return 1
         return 1
 
+    def _track(self):
+        """Open a wait handle to every current job member not yet tracked."""
+        if os.name != "nt" or self._job is None:
+            return
+        kernel32 = _kernel32()
+        capacity = 64
+        while True:
+            info = _id_list(capacity)
+            if kernel32.QueryInformationJobObject(self._job, JobObjectBasicProcessIdList, ctypes.byref(info),
+                                                  ctypes.sizeof(info), None):
+                break
+            if ctypes.get_last_error() != 234 or capacity >= 65536:   # ERROR_MORE_DATA
+                raise TreeError(f"QueryInformationJobObject (process ids) failed ({ctypes.get_last_error()})")
+            capacity *= 4
+        for pid in info.ProcessIdList[:info.NumberOfProcessIdsInList]:
+            if pid and pid not in self._members:
+                handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+                if handle:   # None: it is already gone
+                    self._members[pid] = handle
+
+    def _members_exited(self, deadline):
+        kernel32 = _kernel32()
+        for pid, handle in list(self._members.items()):
+            wait = max(0, int((deadline - time.monotonic()) * 1000))
+            if kernel32.WaitForSingleObject(handle, wait) != WAIT_OBJECT_0:
+                return False
+            kernel32.CloseHandle(handle)
+            del self._members[pid]
+        return True
+
+    def _confirm(self, deadline):
+        while time.monotonic() < deadline:
+            if self.active() == 0:
+                return self._members_exited(deadline)
+            time.sleep(0.005)
+        return self.active() == 0 and self._members_exited(deadline)
+
     # -- ending ---------------------------------------------------------------
     def _terminate_job(self):
         if os.name == "nt" and self._job is not None:
@@ -157,25 +212,23 @@ class ProcessTree:
         """Kill the tree and wait until no process of it is alive. Returns True
         when that was confirmed within ``timeout``; False otherwise (the caller
         must treat the workload as possibly still running)."""
+        self._track()
         self.kill()
         deadline = time.monotonic() + timeout
         try:
             self.process.wait(timeout=max(0.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             return False
-        while time.monotonic() < deadline:
-            if self.active() == 0:
-                return True
-            time.sleep(0.005)
-        return self.active() == 0
+        return self._confirm(deadline)
 
     def wait_exited(self, timeout=10.0):
         """After the leader exited on its own: wait for any remaining
         descendants (they hold inherited handles too), then confirm."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
+            self._track()
             if self.active() == 0:
-                return True
+                return self._members_exited(deadline)
             time.sleep(0.005)
         return self.end(timeout=1.0)
 
@@ -183,6 +236,9 @@ class ProcessTree:
         """Release the job handle. With kill-on-close, Windows ends any process
         still in the job."""
         job, self._job = self._job, None
+        members, self._members = self._members, {}
+        for handle in members.values():
+            _kernel32().CloseHandle(handle)
         if job is not None:
             _kernel32().CloseHandle(job)
 
