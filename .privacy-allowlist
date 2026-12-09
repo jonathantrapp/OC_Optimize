@@ -1,0 +1,23 @@
+# Known-harmless values for tools/privacy_check.py, by SHA-256 prefix (never the value).
+# Add one with: python tools/privacy_check.py --hash '<value>' >> .privacy-allowlist
+# Lines are 'sha256:<16 hex>' or 'path:<glob>'.
+
+# Vendored UI UX Pro Max catalogue examples: a Next.js /users/[id] route and a C:\Users\data sample path.
+sha256:9fe97da8d5d8caaf
+sha256:618e6bcce68e57f8
+
+# Public author credits inside third-party files shipped in the Windows bundle:
+# CPython io.py and a stdlib module (frozen into python312.dll / base_library.zip / the PYZ),
+# and the NVIDIA CUDA NVRTC licence text.
+sha256:92efe35f454c5184
+sha256:62c7b1d40e2a2b82
+sha256:d1b6a703ea89b35a
+sha256:06217a6284337b73
+sha256:7ea23a6631a1ba0f
+sha256:4cdcb69fc86ea5f5
+
+# The checker's own tests contain deliberate fake personal data (any path prefix, e.g. inside source zips).
+path:*tests/test_privacy_check.py
+
+# Qt build-machine path compiled into the upstream PySide6 Qt DLLs (Qt CI account, not a user of this project).
+sha256:66c8b9c55e360826

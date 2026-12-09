@@ -51,6 +51,14 @@ def parser():
     selftest = commands.add_parser("self-test", help="GPU-free test of the watchdog process and emergency stop")
     selftest.add_argument("--json", type=Path)
 
+    diag = commands.add_parser("diagnostic-export",
+                               help="Sanitized read-only diagnostics of one GPU for validation reports")
+    diag.add_argument("--nvoc", type=Path, help="Defaults to the installed bundle")
+    diag.add_argument("--gpu", required=True, help="Exact NVIDIA GPU UUID (not included in the export)")
+    diag.add_argument("--driver", help="Driver version to classify against (default: the measured one)")
+    diag.add_argument("--samples", type=int, default=10, help="Idle telemetry samples, 0.5 s apart")
+    diag.add_argument("--out", type=Path, default=Path("oc-optimize-diagnostics.json"))
+
     estimate = commands.add_parser("estimate", help="Estimate hardware campaign trials and runtime")
     estimate.add_argument("--voltage-points", type=int, default=8)
     estimate.add_argument("--offset-min-mhz", type=int, default=-150)
@@ -93,6 +101,7 @@ def parser():
     units.add_argument("--afterburner-offset", type=int, required=True)
 
     for name, help_text in (
+        ("hardware-stock-test", "Run bounded stock workload references with read-only GPU control"),
         ("hardware-integration-test", "Supervised integration test that unlocks experimental writes"),
         ("hardware-vf-scan", "Per-voltage-point V/F characterization (supervised)"),
         ("hardware-vram-scan", "Adaptive VRAM characterization within authorized bounds (supervised)"),
@@ -104,7 +113,8 @@ def parser():
         command.add_argument("--nvoc", type=Path, help="Defaults to the installed bundle")
         command.add_argument("--stressor", type=Path, help="Defaults to the installed bundle")
         command.add_argument("--gpu", required=True, help="Exact NVIDIA GPU UUID")
-        command.add_argument("--supervised", action="store_true", help="Confirm you are physically supervising")
+        if name != "hardware-stock-test":
+            command.add_argument("--supervised", action="store_true", help="Confirm you are physically supervising")
         command.add_argument("--driver", default=EXPECTED_DRIVER, help="Required NVIDIA driver version")
         command.add_argument("--out", type=Path, default=Path(f"local/{name}.json"))
         command.add_argument("--board-w", type=int, default=FACTORY_BOARD_W, help="Stop above this board draw (<= 220)")
@@ -134,6 +144,9 @@ def parser():
             command.add_argument("--screen-seconds", type=int, default=60)
             command.add_argument("--soak-minutes", type=int, default=20)
             command.add_argument("--regression-pct", type=float, default=1.5)
+        if name in ("hardware-vram-scan", "hardware-trial", "hardware-stock-test"):
+            command.add_argument("--memtest-vulkan", type=Path,
+                                 help="Operator-supplied memtest_vulkan executable: VRAM bandwidth and pattern checks")
         if name == "hardware-validate-profile":
             command.add_argument("--profile", type=Path, required=True)
             command.add_argument("--seconds", type=int, default=180)
@@ -143,6 +156,10 @@ def parser():
             command.add_argument("--offset-mhz", type=int, default=0)
             command.add_argument("--seconds", type=int, default=30)
             command.add_argument("--workloads", nargs="+", default=["cuda"], choices=sorted(WORKLOADS))
+        if name == "hardware-stock-test":
+            command.add_argument("--seconds", type=int, default=20)
+            command.add_argument("--workloads", nargs="+", default=["cuda", "vram", "vulkan", "mixed"],
+                                 choices=sorted(WORKLOADS))
     return root
 
 
@@ -174,6 +191,7 @@ def simulate(args, journal):
 
 
 HARDWARE = {
+    "hardware-stock-test": "stock_test",
     "hardware-integration-test": "integration_test", "hardware-vf-scan": "vf_scan",
     "hardware-vram-scan": "vram_scan", "hardware-validate-profile": "validate", "hardware-trial": "single_trial",
     "hardware-recover": "recover_command", "hardware-memory-units": "memory_units",
@@ -182,6 +200,7 @@ TOOLS = {
     "doctor": ("native", "doctor"), "estimate": ("campaigns", "estimate_command"),
     "benchmark": ("benchmark", "command"), "hardware-report": ("hwreport", "command"),
     "import-3dmark": ("history", "import_3dmark_command"), "self-test": ("selftest", "command"),
+    "diagnostic-export": ("diagnostics", "command"),
 }
 
 

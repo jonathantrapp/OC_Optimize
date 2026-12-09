@@ -2,3 +2,11 @@ patches/*.patch text eol=lf whitespace=-blank-at-eol,-blank-at-eof
 *.cmd text eol=crlf
 *.ps1 text eol=crlf
 *.sh text eol=lf
+.claude/skills/impeccable/scripts/impeccable text eol=lf
+.githooks/pre-commit text eol=lf
+
+# Kept out of release source zips (git archive): agent working notes and tooling state
+HANDOFF_*.md export-ignore
+.claude/ export-ignore
+.github/ export-ignore
+.githooks/ export-ignore

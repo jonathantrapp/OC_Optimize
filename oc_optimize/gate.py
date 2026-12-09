@@ -25,7 +25,7 @@ import json
 import time
 import uuid
 
-from .hardware import TrialSpec, log_event, recover, verify_stock, write_record
+from .hardware import TrialSpec, force_p2_message, log_event, recover, verify_stock, write_record
 from .model import ScanError
 from .native import sha256
 from .nvoc import INTERFACE, Authorization, utc_now
@@ -65,11 +65,37 @@ def check_gate(db, driver, stressor, driver_version, envelope):
     return gate
 
 
-def run_gate(session, stressor, driver_version, watchdog_factory, progress=print):
+def select_underclock_point(curve, baseline_rows, delta_mhz):
+    """Pick a gate probe whose requested clock fits above its lower-voltage neighbor
+    on both the session's stock curve and the current stock curve."""
+    baseline = {row["index"]: row["frequency_mhz"] for row in baseline_rows}
+    ordered = sorted(curve, key=lambda p: (p.voltage_mv, p.index))
+    candidates = []
+    for i, point in enumerate(ordered):
+        if i == 0 or not 650 <= point.voltage_mv <= 900:
+            continue
+        lower = ordered[i - 1]
+        if lower.voltage_mv == point.voltage_mv or (i + 1 < len(ordered) and ordered[i + 1].voltage_mv == point.voltage_mv):
+            continue
+        current_gap = point.frequency_mhz - lower.frequency_mhz
+        initial_gap = baseline[point.index] - baseline[lower.index]
+        if min(current_gap, initial_gap) >= -delta_mhz:
+            candidates.append((point, lower))
+    if not candidates:
+        raise ControlFailure(f"No stock V/F point in 650–900 mV has room for the {delta_mhz} MHz gate probe")
+    return min(candidates, key=lambda pair: abs(pair[0].voltage_mv - 850))
+
+
+def run_gate(session, stressor, driver_version, watchdog_factory, progress=print, out=None):
     driver = session.driver
     gate = {"id": uuid.uuid4().hex, "started": utc_now(), "mode": session.mode,
             "binding": binding(driver, stressor, driver_version, session.envelope), "steps": []}
     passed = False
+    gate["passed"] = False
+    # A killed process cannot run finally. Revoke a previous pass before the first trial.
+    with session.db:
+        gate_row = session.db.execute("INSERT INTO hardware_gate (gpu, created, passed, record) VALUES (?,?,0,?)",
+                                      (driver.gpu.casefold(), gate["started"], json.dumps(gate))).lastrowid
 
     def step(name, function):
         progress(f"[gate] {name}")
@@ -84,6 +110,16 @@ def run_gate(session, stressor, driver_version, watchdog_factory, progress=print
                               "seconds": round(time.monotonic() - started, 1)})
         return detail
 
+    def probe_index(name, delta):
+        _, current, _ = verify_stock(driver, session.baseline, session.envelope)
+        point, lower = select_underclock_point(current, session.baseline.curve, delta)
+        gate.setdefault("point_probes", {})[name] = {
+            "index": point.index, "voltage_mv": point.voltage_mv, "stock_mhz": point.frequency_mhz,
+            "requested_mhz": point.frequency_mhz + delta, "delta_mhz": delta,
+            "lower_index": lower.index, "lower_mhz": lower.frequency_mhz,
+        }
+        return point.index
+
     try:
         baseline = step("stock baseline and references", lambda: _references(session))
         curve = [p for p in driver.curve()]
@@ -91,19 +127,18 @@ def run_gate(session, stressor, driver_version, watchdog_factory, progress=print
         if not points:
             raise ControlFailure("No driver V/F point between 650 and 900 mV for the lock test")
         lock_point = min(points, key=lambda p: abs(p.voltage_mv - 800))
-        offset_point = min(points, key=lambda p: abs(p.voltage_mv - 850))
 
         step("V/F point offset round trip", lambda: _expect_pass(session.trial(TrialSpec(
-            "gate", "gate", ("idle@5",), 5, points={offset_point.index: -30}))))
+            "gate", "gate", ("idle@5",), 5, points={probe_index("round_trip", -30): -30}))))
         step("voltage-point lock under load", lambda: _expect_pass(session.trial(TrialSpec(
             "gate", "gate", ("vulkan@20",), 20, lock_point=lock_point.index,
             expect={"voltage_mv": lock_point.voltage_mv, "frequency_mhz": lock_point.default_mhz}))))
         step("P0 core offset round trip", lambda: _expect_pass(session.trial(TrialSpec(
             "gate", "gate", ("idle@5",), 5, core_mhz=-30))))
         calibration = step("memory unit calibration", lambda: _memory_units(session, baseline))
-        step("independent watchdog rollback", lambda: _watchdog(session, watchdog_factory, offset_point.index))
-        step("journal recovery", lambda: _recovery(session, offset_point.index))
-        verify_stock(driver, session.baseline, session.envelope)
+        step("independent watchdog rollback", lambda: _watchdog(session, watchdog_factory, probe_index("watchdog", -30)))
+        step("journal recovery", lambda: _recovery(session, probe_index("recovery", -15)))
+        step("final verified stock readback", lambda: bool(verify_stock(driver, session.baseline, session.envelope)))
         stock_peak = max((s["voltage_mv"] for s in baseline["samples"]), default=None)
         gate.update({
             "memory_calibration": calibration, "stock_peak_voltage_mv": stock_peak,
@@ -116,8 +151,11 @@ def run_gate(session, stressor, driver_version, watchdog_factory, progress=print
         gate["finished_epoch"] = time.time()
         gate["passed"] = passed
         with session.db:
-            session.db.execute("INSERT INTO hardware_gate (gpu, created, passed, record) VALUES (?,?,?,?)",
-                               (driver.gpu.casefold(), gate["finished"], int(passed), json.dumps(gate)))
+            session.db.execute("UPDATE hardware_gate SET created=?, passed=?, record=? WHERE rowid=?",
+                               (gate["finished"], int(passed), json.dumps(gate), gate_row))
+        if out is not None:
+            from .nvoc import utc_file
+            utc_file(out, gate)
     return gate
 
 
@@ -128,16 +166,15 @@ def _expect_pass(record):
 
 
 def _references(session):
-    session.establish(reference_workloads=("cuda", "vulkan", "vram"), seconds=20)
+    session.establish(reference_workloads=("cuda", "vulkan", "vram"), seconds=20, require_p0_memory=True)
     rows = session.db.execute(
-        "SELECT record FROM hardware_trial WHERE gpu=? AND state='completed' ORDER BY rowid DESC LIMIT 3",
+        "SELECT record FROM hardware_trial WHERE gpu=? AND state='completed' ORDER BY rowid DESC LIMIT 4",
         (session.driver.gpu.casefold(),)).fetchall()
     records = [json.loads(row["record"]) for row in rows]
-    samples = [s for record in records for s in record["samples"] if s.get("workload") == "cuda"]
+    samples = [s for record in records for s in record["samples"] if s.get("workload") in ("cuda", "cuda-check")]
     pstates = {name: summary.get("pstates") for record in records for name, summary in record["operating"].items()}
-    if "P0" not in " ".join(pstates.get("vram") or []):
-        raise ControlFailure(f"The VRAM workload did not run in P0 ({pstates.get('vram')}); P0 memory offsets "
-                             "would not apply to it")
+    if session.baseline.stock_memory_mhz is None:
+        raise ControlFailure(force_p2_message("vram", pstates.get("vram")))
     return {"samples": samples, "pstates": pstates}
 
 
@@ -146,7 +183,10 @@ def _memory_units(session, baseline):
     record = session.trial(TrialSpec("gate", "memory-units", ("vram@20",), 20, memory_mhz=delta))
     if record["outcome"] != "passed":
         raise ControlFailure(f"Memory calibration trial ended {record['outcome']}: {record['fault']}")
-    measured = record["operating"]["vram"]["median_memory_mhz"]
+    summary = record["operating"]["vram"]
+    if not summary.get("p0_memory_mhz") or not session.baseline.stock_memory_mhz:
+        raise ControlFailure(f"Memory calibration requires a measured P0 reference and P0 readback: {summary}")
+    measured = summary["p0_memory_mhz"]
     stock = session.baseline.stock_memory_mhz
     ratio = (measured - stock) / delta
     if not .2 <= ratio <= 5:
@@ -165,8 +205,11 @@ def _watchdog(session, watchdog_factory, point):
     write_record(session.db, record, "pending")
     watchdog = watchdog_factory(heartbeat_timeout_s=3.0)
     try:
-        driver.set_point_offset(point, -30)
         watchdog.arm(record["id"], None, time.monotonic() + 120)
+        driver.set_point_offset(point, -30)
+        record["readback"] = session.verify_applied(TrialSpec("gate", "watchdog-test", (), 0, points={point: -30}), initial=True)
+        write_record(session.db, record, "pending")
+        watchdog.heartbeat()
         deadline = time.monotonic() + 30
         while (trip := watchdog.poll()) is None and time.monotonic() < deadline:
             time.sleep(.5)
@@ -200,6 +243,11 @@ def _recovery(session, point):
               "knobs": {"points": {str(point): -15}}, "attempted": [f"point:{point}"], "samples": [],
               "factory_limit_w": session.baseline.factory_limit_w}
     write_record(session.db, record, "pending")
+    session.watchdog.arm(record["id"], None, time.monotonic() + 120)
+    session.guard(record["id"])
     driver.set_point_offset(point, -15)
+    record["readback"] = session.verify_applied(TrialSpec("gate", "recovery-test", (), 0, points={point: -15}), initial=True)
+    write_record(session.db, record, "pending")
     recovered = recover(session.db, driver, session.driver_version, session.envelope)
+    session.watchdog.disarm()
     return {"trial": recovered["id"], "recovered_at": recovered["recovered_at"]}

@@ -15,7 +15,7 @@ from contextlib import closing
 from argparse import Namespace
 from unittest.mock import patch
 
-from emulator_support import GPU, NVOC, PREFIX, STRESSOR, Emulator, FakeEvents
+from emulator_support import GPU, MEMTEST, NVOC, PREFIX, STRESSOR, Emulator, FakeEvents, gpu
 
 from oc_optimize import campaigns, hwreport
 from oc_optimize.hardware import HardwareSession, TrialSpec, journal, recover
@@ -68,18 +68,39 @@ class TrialFaultTests(EmulatorCase):
         self.assertTrue(all(s["voltage_mv"] and s["clock_mhz"] for s in record["samples"]))
         self.assert_stock()
 
-    def test_coupled_core_and_point_offsets_are_read_back_and_rolled_back(self):
-        self.emu.update(coupled_core_curve=True)
+    def test_coupled_core_offset_is_read_back_and_rolled_back(self):
         session = self.session(references=())
-        point = session.baseline.curve[0]["index"]
-        record = session.trial(TrialSpec("trial", "combined", ("idle@3",), 3, core_mhz=-30, points={point: 15}))
+        record = session.trial(TrialSpec("trial", "core", ("idle@3",), 3, core_mhz=-30))
         self.assertEqual(record["outcome"], "passed")
         self.assertEqual(record["readback"]["offsets"], {"core": -30, "memory": 0})
         self.assertEqual(record["readback"]["curve_core_mhz"], -30)
-        self.assertEqual(record["readback"]["points"], {
-            str(row["index"]): -15 if row["index"] == point else -30 for row in session.baseline.curve
-        })
+        self.assertEqual(set(record["readback"]["points"].values()), {-30})
         self.assertIn("rollback_verified_at", record)
+        self.assert_stock()
+        point = session.baseline.curve[0]["index"]
+        with self.assertRaisesRegex(ValueError, "one delta table"):
+            TrialSpec("trial", "combined", ("idle@3",), 3, core_mhz=-30, points={point: 15})
+
+    def test_driver_reset_during_an_idle_hold_stops_it_at_once(self):
+        # 2026-12-07: a game TDR during a 30-minute benchmark hold left the
+        # candidate applied; the reset must end the hold within one check.
+        session = self.session(references=())
+        sleeps = []
+
+        def sleep(_seconds):
+            sleeps.append(_seconds)
+            if len(sleeps) == 1:
+                with gpu.State(self.emu.state) as data:
+                    data["events"] += 1
+
+        session.sleep = sleep
+        with patch("oc_optimize.hardware.DRIVER_EVENT_INTERVAL_S", 0):
+            started = time.monotonic()
+            record = session.trial(TrialSpec("trial", "core", ("idle@30",), 30, core_mhz=-30))
+        self.assertEqual(record["outcome"], "driver_reset")
+        self.assertIn("display-driver reset", record["fault"])
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertLessEqual(len([s for s in record["samples"] if s.get("workload") == "idle"]), 3)
         self.assert_stock()
 
     def test_unstable_candidate_is_rejected_then_clean_baseline_is_verified(self):
@@ -293,9 +314,12 @@ class CampaignTests(EmulatorCase):
         self.assert_stock()
 
         campaigns.vram_scan(self.emu.args(
-            memory_max_mhz=1200, memory_min_mhz=0, memory_step_mhz=50, screen_seconds=20, soak_minutes=5,
+            memory_max_mhz=1200, memory_min_mhz=0, memory_step_mhz=50, screen_seconds=40, soak_minutes=5,
             regression_pct=1.5, margin_mhz=50, max_trials=40, resume=None, out=self.emu.path / "vram.json",
-            _no_watchdog=True))
+            # .03: a 40 s screen must span several 0.5 s telemetry samples. At .01 (0.4 s) a screen
+            # yields ~4 samples, so the one trailing P8 sample memtest_vulkan leaves while it writes its
+            # verdict drops P0 coverage to 75 %, under the 80 % the backend requires.
+            memtest_vulkan=MEMTEST, _memtest_prefix=PREFIX, _time_scale=.03, _no_watchdog=True))
         vram = json.loads((self.emu.path / "vram.json").read_text())
         # Synthetic truth: errors above 900, error-correction slowdown above 750.
         self.assertLessEqual(vram["screened_stable_mhz"], 900)

@@ -51,7 +51,7 @@ About 5–10 minutes. It runs these steps in order and stops at the first failur
 | Step | What happens | Writes |
 |---|---|---|
 | stock baseline and references | stock CUDA, Vulkan and VRAM workloads; the VRAM workload must run in **P0**; records the stock loaded peak voltage | none |
-| V/F point offset round trip | −30 MHz on one point near 850 mV, idle, read back, roll back | −30 MHz point |
+| V/F point offset round trip | −30 MHz on the point nearest 850 mV with sufficient spacing above its lower-voltage neighbor on both stock captures, idle, read back, roll back | −30 MHz point |
 | voltage-point lock under load | locks the driver point nearest 800 mV under Vulkan load; the measured voltage and clock must match the table | lock ≤ 900 mV |
 | P0 core offset round trip | −30 MHz core P0 offset, read back, roll back | −30 MHz core |
 | memory unit calibration | −200 MHz NVAPI memory delta under the VRAM workload; measures the effective memory clock change | −200 MHz memory |

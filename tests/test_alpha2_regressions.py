@@ -217,6 +217,7 @@ class ArbitrationTests(unittest.TestCase):
                 f"with GpuArbiter({GPU!r}).{kind}():\n print('held', flush=True)\n time.sleep({seconds})\n")
         process = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True, cwd=ROOT,
                                    env={**os.environ, "PYTHONPATH": str(ROOT)})
+        self.addCleanup(process.stdout.close)  # cleanups run last-in first-out: wait, then close
         self.addCleanup(process.wait, 30)
         self.assertEqual(process.stdout.readline().strip(), "held")
         return process
@@ -742,12 +743,16 @@ class PackagingTests(unittest.TestCase):
         for required in ("docs/windows-validation.md", "docs/architecture.md", "scripts/install.ps1", "README.md"):
             self.assertIn(required, listing)
             self.assertTrue((ROOT / required).is_file(), required)
+        build = (ROOT / "packaging" / "build-windows.ps1").read_text()
+        self.assertIn("packaging/bundle-files.txt", build)
+        self.assertIn("packaging/licenses", build)
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
-        self.assertIn("packaging/bundle-files.txt", workflow)
+        self.assertIn("packaging/build-windows.ps1", workflow)
         self.assertIn("self-test", workflow)
+        self.assertIn("OC_OPTIMIZE_FROZEN_HOST", workflow)
 
-    def test_version_is_alpha_4(self):
-        self.assertEqual(oc_optimize.__version__, "0.1.0-alpha.4")
+    def test_version_is_current(self):
+        self.assertEqual(oc_optimize.__version__, "0.2.0-alpha.1")
 
 
 if __name__ == "__main__":

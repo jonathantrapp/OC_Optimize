@@ -13,15 +13,28 @@ Coverage and what each verdict can and cannot detect:
              and engine errors and reports FPS. It has no pixel-correctness
              check, so it cannot detect silent rendering artifacts.
 * ``mixed``  CUDA validation and the Vulkan render load concurrently.
+* ``cuda-check`` GEMM-only CUDA with validation: a fixed amount of work per
+             run, so its TFLOPS (per MHz of effective clock) is the stock
+             health reference after a failed candidate. ``cuda`` TFLOPS is not:
+             its random kernel mix makes the GEMM share of a run vary.
+* ``memtest`` Optional operator-supplied memtest_vulkan (see ``memtest.py``):
+             Vulkan VRAM pattern test in P0. Throughput: median written +
+             checked GB/s per 30 s interval, repeatable within 0.3 %; the
+             only workload whose throughput is fit for VRAM regression checks.
 """
 
 import re
 from dataclasses import dataclass, field
 from statistics import median
 
+from . import memtest
 from .model import finite_number
 from .safety import CandidateFailure, ControlFailure
 
+# Reference validations the stressor logs per precision, including the minor
+# precisions (FP16/BF16/TF32) its kernel mixture picks, which the verdict's
+# per-precision rows do not count: "[FP16] validate | abs=... | rel=... | OK".
+VALIDATION = re.compile(r"^\[(\w+)\] validate \|.*\|\s*(\S+)\s*$", re.MULTILINE)
 FPS = re.compile(r"\[VKGFX-H\]\s+[\d.]+s\s+\|\s+([\d.]+)\s+fps")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -34,6 +47,9 @@ class Workload:
     verdict: bool = True
     graphics: bool = False
     description: str = ""
+    program: str = "stressor"
+    min_seconds: int = 3
+    max_seconds: int = 3600
 
     def command(self, gpu, seconds, verdict_path):
         args = ["--gpu-uuid", gpu[4:], "--duration", str(seconds), *self.arguments]
@@ -59,10 +75,20 @@ WORKLOADS = {
         env={"NVOC_VERIFY_SLAB_PCT": "60"}, graphics=True,
         description="VRAM integrity: address-walk slab and resident patterns",
     ),
+    # Stock-health reference: GEMM only, so every run executes the same work
+    # (1470 iterations in 20 s on GA104) and TFLOPS repeats within ~1 %. The
+    # ``cuda`` mix picks kernels at random and counts only GEMM FLOPs, so its
+    # TFLOPS swung 0.107-0.259 between identical stock runs (2026-12-07).
+    "cuda-check": Workload("cuda-check", ("--profile", "low-vram", "--precisions", "fp32", "--validate-interval", "3",
+                                          "--kernel-types", "gemm", "--kernel-mixture", "gemm:1"),
+                           min_seconds=20, description="Deterministic GEMM-only stock throughput reference"),
     "vulkan": Workload("vulkan", ("--vulkan-only", "--vulkan"), verdict=False, graphics=True,
                        description="Vulkan graphics render load"),
     "mixed": Workload("mixed", (*CUDA_BASE, "--vulkan"), graphics=True,
                       description="CUDA validation with concurrent Vulkan rendering"),
+    "memtest": Workload("memtest", (), verdict=False, program="memtest", min_seconds=memtest.MIN_SECONDS,
+                        max_seconds=memtest.MAX_SECONDS,
+                        description="memtest_vulkan VRAM pattern test with P0 bandwidth"),
 }
 
 
@@ -70,7 +96,13 @@ def fps_values(text):
     return [float(value) for value in FPS.findall(ANSI.sub("", text))]
 
 
-def validate_verdict(report, expected_duration):
+def logged_validations(clean):
+    """(passed, failed) reference validations in the stressor log."""
+    results = [status for _, status in VALIDATION.findall(clean)]
+    return sum(status == "OK" for status in results), [status for status in results if status != "OK"]
+
+
+def validate_verdict(report, expected_duration, logged_ok=0):
     """CUDA verdict to throughput metrics; raises CandidateFailure on errors."""
     try:
         if report["stressor"] != "cli-stressor-cuda-rs":
@@ -94,7 +126,9 @@ def validate_verdict(report, expected_duration):
                 raise CandidateFailure("Throughput unavailable")
         if report["result"] != "pass":
             raise CandidateFailure(f"Stressor verdict {report['result']} ({report.get('classification')})")
-        if sum(row["validations"] for row in results) == 0:
+        # A short VRAM run can validate only the mixture's minor precisions;
+        # those logged checks count. Zero checks of any kind is not a pass.
+        if sum(row["validations"] for row in results) + logged_ok == 0:
             raise CandidateFailure("No reference computation checks ran")
         if sum(row["detectors"]["elements_checked"] for row in results) == 0:
             raise CandidateFailure("No detector coverage")
@@ -117,16 +151,24 @@ def output_tail(clean, lines=12, limit=1500):
     return f"\n--- stressor output (last lines) ---\n{tail[-limit:]}" if tail else " (no stressor output)"
 
 
-def evaluate(workload, verdict, text, returncode, seconds):
+def evaluate(workload, verdict, text, returncode, seconds, gpu_name=None):
     """Return workload metrics or raise CandidateFailure/ControlFailure."""
     metrics = {"workload": workload.name}
     clean = ANSI.sub("", text)
+    if workload.program == "memtest":
+        # Its exit status after Ctrl+Break is not documented: the printed
+        # verdict and per-interval checks decide.
+        return {**metrics, **memtest.metrics(clean, gpu_name)}
     if "[FATAL] Vulkan" in clean or "[VulkanGfx] Thread crashed" in clean:
         raise CandidateFailure("Vulkan engine reported a device or render error")
     if workload.verdict:
         if verdict is None:
             raise CandidateFailure(f"Stressor produced no verdict (exit {returncode}){output_tail(clean)}")
-        metrics.update(validate_verdict(verdict, seconds))
+        passed, failed = logged_validations(clean)
+        if failed:
+            raise CandidateFailure(f"Stressor reference validation failed ({len(failed)}: {failed[:3]})")
+        metrics.update(validate_verdict(verdict, seconds, passed))
+        metrics["logged_validations"] = passed
     if workload.graphics:
         values = fps_values(clean)
         if not values:
@@ -141,8 +183,11 @@ def evaluate(workload, verdict, text, returncode, seconds):
 
 
 def primary_rate(metrics):
-    """A single comparable throughput number for regressions: the memory work
-    rate for VRAM workloads, TFLOPS for compute, FPS for graphics only."""
+    """A single comparable throughput number for regressions: memtest_vulkan
+    bandwidth, the memory work rate for VRAM workloads (a noisy proxy, not
+    used for VRAM regression checks), TFLOPS for compute, FPS for graphics."""
+    if metrics.get("workload") == "memtest":
+        return metrics["bandwidth_gbps"]
     if metrics.get("workload") == "vram" and metrics.get("work_rate"):
         return sum(metrics["work_rate"].values())
     if metrics.get("throughput_tflops"):

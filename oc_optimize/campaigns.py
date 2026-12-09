@@ -10,11 +10,12 @@ from pathlib import Path
 
 from .budget import estimate
 from .gate import GATE_AUTHORIZATION, check_gate, run_gate
-from .hardware import EXPECTED_DRIVER, HardwareSession, TrialSpec, final_rollback, journal, recover
+from .hardware import EXPECTED_DRIVER, HardwareSession, TrialSpec, final_rollback, journal, recover, verify_stock
 from .hwwatchdog import HardwareWatchdog
 from .model import ScanError
 from .native import resolve_tools
 from .nvoc import NATIVE_MAX_LOCK_MV, Authorization, Nvoc, require_windows, utc_file, utc_now
+from .privilege import require_write_privilege
 from .profiles import (
     candidate_profiles,
     check_margin,
@@ -25,7 +26,8 @@ from .profiles import (
 )
 from .safety import ControlFailure, EmergencyStop, Envelope
 from .vf import VfConfig, characterize, eligible_points, interpolate, select_bins
-from .vram import VramConfig, afterburner_mapping, characterize_memory
+from .memtest import sha256 as memtest_sha256
+from .vram import VramConfig, afterburner_mapping, characterize_memory, screen_workloads, soak_workloads
 
 RESULTS = """CREATE TABLE IF NOT EXISTS hardware_result (
     id INTEGER PRIMARY KEY, campaign TEXT NOT NULL, kind TEXT NOT NULL, created TEXT NOT NULL, payload TEXT NOT NULL
@@ -93,19 +95,29 @@ def register_campaign(db, campaign, config, resume):
 
 
 @contextmanager
-def supervised_session(args, authorization, *, gate_required=True, references=("cuda",)):
+def supervised_session(args, authorization, *, gate_required=True, references=("cuda",), stock_only=False):
     # ``_prefix``/``_events``/``_platform_ok`` exist only for the emulator test
     # harness; argparse never sets them.
     prefix, events = getattr(args, "_prefix", ()), getattr(args, "_events", None)
     if not getattr(args, "_platform_ok", False):
         require_windows()
-    if not args.supervised:
+    if not stock_only and not args.supervised:
         raise ValueError("Confirm physical supervision with --supervised")
+    # Before any workload: a physical write session without administrator
+    # rights cannot write, and its watchdog could not restore stock.
+    require_write_privilege(args, writes=not stock_only)
     nvoc_path, stressor_path = resolve_tools(args.nvoc, args.stressor)
     if stressor_path is None:
         raise ScanError("The CUDA stressor was not found")
-    driver = Nvoc(nvoc_path, args.gpu, supervised=True, authorization=authorization, prefix=prefix)
+    driver = Nvoc(nvoc_path, args.gpu, supervised=not stock_only, authorization=authorization, prefix=prefix)
+    driver.arbiter.database = str(Path(args.db).resolve())
     envelope = envelope_from(args)
+    memtest_program = None
+    if getattr(args, "memtest_vulkan", None):
+        path = Path(args.memtest_vulkan).resolve()
+        if not path.is_file():
+            raise ScanError(f"memtest_vulkan not found: {path}")
+        memtest_program = (getattr(args, "_memtest_prefix", ()), path, memtest_sha256(path))
     # One controller per GPU across every database, held for the whole command.
     with driver.arbiter.session(), journal(args.db) as db:
         if latch := driver.arbiter.latched():
@@ -115,21 +127,64 @@ def supervised_session(args, authorization, *, gate_required=True, references=("
         try:
             session = HardwareSession(db, driver, stressor_path, envelope=envelope, events=events,
                                       driver_version=args.driver, stressor_prefix=prefix,
-                                      sleep=getattr(args, "_sleep", time.sleep))
+                                      sleep=getattr(args, "_sleep", time.sleep), memtest_program=memtest_program)
+            session.time_scale = float(getattr(args, "_time_scale", 1.0))
             if not getattr(args, "_no_watchdog", False):
                 idle = driver.status()
                 dog = HardwareWatchdog(driver, args.db, envelope, idle["power_limit_w"],
-                                       require_hotspot=idle.get("hotspot_c") is not None)
+                                       require_hotspot=True)
                 session.watchdog = dog
             if references:
                 session.establish(reference_workloads=references, seconds=20)
             yield session, gate, stressor_path
         finally:
-            if dog is not None:
-                dog.close()
-            problem = final_rollback(db, driver, envelope)
-        if problem:
-            raise ControlFailure(f"{problem}. Emergency stop latched: run hardware-recover.")
+            try:
+                if dog is not None:
+                    dog.close()
+            finally:
+                if stock_only:
+                    verify_stock(driver, session.baseline, envelope)
+                    problem = None
+                else:
+                    problem = final_rollback(db, driver, envelope)
+                import sys
+                if problem:
+                    original = sys.exc_info()[1]
+                    raise ControlFailure(f"{problem}. Earlier failure: {original}. "
+                                         "Emergency stop latched: run hardware-recover.") from original
+                # A watchdog trip during the last trial latches the emergency
+                # stop with no later write or guard to notice it. Stock is
+                # verified above, but the command did not succeed.
+                if sys.exc_info()[1] is None and (latch := driver.arbiter.latched()):
+                    raise EmergencyStop(f"Emergency stop latched during this command ({latch.get('reason')}). "
+                                        "Stock was verified; run hardware-recover before the next command.")
+
+
+def stock_test(args):
+    if not 10 <= args.seconds <= 300 or not 1 <= len(args.workloads) <= 4:
+        raise ValueError("Use 1–4 stock workloads of 10–300 seconds each")
+    evidence = {"started": utc_now(), "passed": False, "database": str(Path(args.db).resolve()),
+                "gpu": args.gpu, "workloads": list(args.workloads), "trials": []}
+    try:
+        with supervised_session(args, Authorization(), gate_required=False, references=(), stock_only=True) as (session, _, _):
+            session.establish(reference_workloads=())
+            if session.baseline.factory_limit_w != 220 or session.baseline.idle.get("hotspot_c") is None:
+                raise ControlFailure("Stock testing requires the 220 W factory limit and hotspot telemetry")
+            for name in args.workloads:
+                trial = session.trial(TrialSpec("reference", "reference", (name,), args.seconds))
+                evidence["trials"].append(trial)
+                if trial["outcome"] != "passed":
+                    raise ControlFailure(f"Stock {name} failed: {trial['fault']}")
+                if name == "vram" and not trial["operating"][name].get("p0_memory_mhz"):
+                    raise ControlFailure("Stock VRAM reference lacks loaded P0 memory clock evidence")
+        evidence["passed"] = True
+    except BaseException as exc:
+        evidence["fault"] = str(exc) or type(exc).__name__
+        raise
+    finally:
+        evidence["finished"] = utc_now()
+        utc_file(args.out, evidence)
+    print(f"Stock references passed. Evidence in {Path(args.out).resolve()}")
 
 
 def integration_test(args):
@@ -139,8 +194,7 @@ def integration_test(args):
         return HardwareWatchdog(driver, args.db, session.envelope, idle["power_limit_w"], **kwargs)
 
     with supervised_session(args, GATE_AUTHORIZATION, gate_required=False, references=()) as (session, _, stressor):
-        gate = run_gate(session, stressor, args.driver, factory)
-    utc_file(args.out, gate)
+        gate = run_gate(session, stressor, args.driver, factory, out=args.out)
     print(f"Integration test {'PASSED' if gate['passed'] else 'FAILED'}; evidence in {Path(args.out).resolve()}")
 
 
@@ -211,18 +265,23 @@ def vf_scan(args):
 def vram_scan(args):
     config = VramConfig(max_mhz=args.memory_max_mhz, min_mhz=args.memory_min_mhz, step_mhz=args.memory_step_mhz,
                         screen_seconds=args.screen_seconds, soak_minutes=args.soak_minutes,
-                        regression=args.regression_pct / 100, margin_mhz=args.margin_mhz, max_trials=args.max_trials)
-    authorization = Authorization(memory_min_mhz=0, memory_max_mhz=config.max_mhz)
-    with supervised_session(args, authorization, references=("cuda", "vram")) as (session, gate, _):
+                        regression=args.regression_pct / 100, margin_mhz=args.margin_mhz, max_trials=args.max_trials,
+                        memtest=bool(getattr(args, "memtest_vulkan", None)))
+    authorization = Authorization(memory_min_mhz=0, memory_max_mhz=config.max_mhz,
+                                  max_lock_mv=config.memtest_lock_mv if config.memtest else 0)
+    references = ("cuda", "vram")
+    if not config.memtest:
+        print("No --memtest-vulkan: the VRAM scan checks integrity only, without a bandwidth regression check")
+    with supervised_session(args, authorization, references=references) as (session, gate, _):
         campaign = args.resume or uuid.uuid4().hex
         calibration = gate["memory_calibration"]
         sha = register_campaign(session.db, campaign, {
             "kind": "vram", "gpu": session.driver.gpu.casefold(), "driver_version": args.driver, "mode": session.mode,
             "binding": gate["binding"], "calibration": calibration, "authorization": asdict(authorization),
-            "config": asdict(config),
+            "config": asdict(config), "memtest_sha256": session.memtest[2] if session.memtest else None,
         }, resume=bool(args.resume))
         session.campaign_sha = sha
-        completed = replay(session.db, campaign, ("vram-screen", "vram-soak"),
+        completed = replay(session.db, campaign, ("vram-bandwidth", "vram-screen", "vram-soak"),
                            lambda r: (r["phase"], r["knobs"]["memory_mhz"]), gpu=session.driver.gpu, sha=sha,
                            check=vram_replay_check(config, authorization))
         result = characterize_memory(session, config, campaign, calibration, completed)
@@ -273,9 +332,11 @@ def recover_command(args):
     _platform(args)
     if not args.supervised:
         raise ValueError("Confirm physical supervision with --supervised")
+    require_write_privilege(args)  # recovery writes stock values
     nvoc_path, _ = resolve_tools(args.nvoc, args.stressor or args.nvoc)
     # Recovery may only write zeros; the authorization stays read-only.
     driver = Nvoc(nvoc_path, args.gpu, supervised=True, prefix=getattr(args, "_prefix", ()))
+    driver.arbiter.database = str(Path(args.db).resolve())
     with driver.arbiter.session(), journal(args.db) as db:
         record = recover(db, driver, args.driver)
     utc_file(args.out, record)
@@ -290,9 +351,15 @@ def memory_units(args):
     nvoc_path, _ = resolve_tools(args.nvoc, args.stressor or args.nvoc)
     driver = Nvoc(nvoc_path, args.gpu)
     delta = driver.offsets()["memory"]
+    table = driver.memory_deltas()
+    # Measured on 617.42: Afterburner leaves the P0 P-state delta at 0 and
+    # programs the memory-domain V/F table (P0 point = highest index).
+    source = "P0 P-state delta"
+    if delta == 0 and table:
+        delta, source = table[max(table)], "memory-domain V/F table, P0 point"
     ratio = afterburner_mapping(delta, args.afterburner_offset)
     payload = {"at": utc_now(), "afterburner_offset_mhz": args.afterburner_offset, "nvapi_p0_delta_mhz": delta,
-               "nvapi_per_afterburner": ratio}
+               "nvapi_per_afterburner": ratio, "source": source, "memory_table_deltas": table}
     mode = "EMULATED" if driver.emulated else "HARDWARE_MEASURED"
     with journal(args.db) as db:
         save_result(db, "units", "memory-units", payload, {"gpu": driver.gpu.casefold(), "mode": mode})
@@ -351,8 +418,10 @@ def vf_replay_check(config, bins, authorization):
 
 
 def vram_replay_check(config, authorization):
-    plans = {"vram-screen": (["vram"], config.screen_seconds),
-             "vram-soak": ([f"vram@{config.soak_minutes * 60}", "mixed@120"], config.screen_seconds)}
+    plans = {"vram-bandwidth": ([f"memtest@{config.screen_seconds}"], config.screen_seconds),
+             "vram-screen": (screen_workloads(config), config.screen_seconds),
+             "vram-soak": (soak_workloads(config), config.screen_seconds)}
+    locked = ("vram-bandwidth", "vram-screen") if config.memtest else ()
 
     def check(record):
         workloads, seconds = plans[record["phase"]]
@@ -360,9 +429,12 @@ def vram_replay_check(config, authorization):
             return "its workloads or duration differ from the campaign configuration"
         knobs = record.get("knobs") or {}
         memory = knobs.get("memory_mhz")
-        if knobs.get("core_mhz") or knobs.get("points") or knobs.get("lock_point") is not None:
+        if knobs.get("core_mhz") or knobs.get("points"):
             return "it changed knobs other than the memory offset"
-        if type(memory) is not int or not config.floor_mhz <= memory <= config.max_mhz:
+        if (knobs.get("lock_point") is not None) != (record["phase"] in locked):
+            return "its core lock differs from the campaign configuration"
+        low = 0 if record["phase"] == "vram-bandwidth" else config.floor_mhz
+        if type(memory) is not int or not low <= memory <= config.max_mhz:
             return "its memory offset lies outside the campaign bounds"
         return _common_check(record, authorization)
 

@@ -1,0 +1,70 @@
+name: Card diagnostics report
+description: Send a read-only diagnostic report so a new NVIDIA card can be added.
+title: "Diagnostics: <card name> <driver version>"
+labels: ["diagnostics"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping. Follow the [tester guide](https://github.com/jonathantrapp/OC_Optimize/blob/main/docs/tester-guide.md) first.
+        Collecting the report does **not** change clocks, voltages, power limits or fans.
+        Tuning stays locked on your card until it has been validated. Sending this report does not unlock it.
+  - type: input
+    id: card
+    attributes:
+      label: Card
+      description: Exact name, as the app or nvidia-smi shows it.
+      placeholder: NVIDIA GeForce RTX 5070 Ti
+    validations:
+      required: true
+  - type: dropdown
+    id: form
+    attributes:
+      label: Desktop or laptop
+      options:
+        - Desktop card
+        - Laptop GPU
+    validations:
+      required: true
+  - type: input
+    id: board
+    attributes:
+      label: Board partner and model
+      description: Founders Edition, or the partner card's name. Say if it is factory-overclocked.
+      placeholder: Founders Edition / ASUS TUF OC / laptop model
+    validations:
+      required: true
+  - type: input
+    id: driver
+    attributes:
+      label: NVIDIA driver version
+      placeholder: "617.42"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: OC Optimize version
+      placeholder: 0.2.0-alpha.1
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Installation check
+      description: The `manifest_ok` and `interface_ok` values from `doctor`. Do not paste doctor.json as is, because it contains file paths.
+      placeholder: "manifest_ok: true, interface_ok: true"
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: Cooling (stock or custom fan curve), other tuning tools installed, anything odd you saw.
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Before you send
+      options:
+        - label: I attached diagnostics.json (drag it into the "Anything else" box), and I read it first.
+          required: true
+        - label: It has no GPU UUID, serial number, user name, computer name or file path in it.
+          required: true
