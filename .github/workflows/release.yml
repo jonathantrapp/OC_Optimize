@@ -1,0 +1,110 @@
+name: Publish release
+
+# Publishes one already-built, already-verified candidate. Started by hand only.
+# It never builds: it downloads the candidate artifact from the Verification
+# run named in the inputs, checks its bytes against the approved SHA-256 and its
+# recorded provenance, refuses a version that already has a release or tag,
+# runs the privacy gates, and creates a DRAFT pre-release that the maintainer
+# reviews and publishes on github.com. No step replaces existing assets.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version, as in oc_optimize/__init__.py (for example 0.2.0-alpha.2). Tag: v<version>'
+        required: true
+      run_id:
+        description: 'Run id of the Verification workflow run that built and verified the candidate'
+        required: true
+      sha256:
+        description: 'Approved SHA-256 of oc-optimize-windows-x64.zip (from VERIFICATION.md)'
+        required: true
+      commit:
+        description: 'Full source commit id the candidate was built from'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    # Configure required reviewers for this environment in the repository settings.
+    environment: release
+    permissions:
+      contents: write   # create the draft release and its tag
+      actions: read     # download the candidate artifact from another run
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.commit }}
+          path: source
+          fetch-depth: 0
+      - name: The commit is the one named, and it carries the version named
+        env:
+          COMMIT: ${{ inputs.commit }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          test "$(git -C source rev-parse HEAD)" = "$COMMIT"
+          grep -q "__version__ = \"$VERSION\"" source/oc_optimize/__init__.py
+      - name: Refuse a version that is already released or tagged
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName > releases.json
+          git -C source tag --list | python3 -c 'import json,sys; print(json.dumps([{"tagName": t.strip()} for t in sys.stdin if t.strip()]))' > tags.json
+          python3 -c 'import json; print(json.dumps(json.load(open("releases.json")) + json.load(open("tags.json"))))' > existing.json
+          python3 source/tools/release_provenance.py check-unreleased --version "$VERSION" --releases-json existing.json
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: oc-optimize-windows-x64
+          path: candidate
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: The candidate is the approved bytes, built from that commit
+        env:
+          COMMIT: ${{ inputs.commit }}
+          VERSION: ${{ inputs.version }}
+          SHA256: ${{ inputs.sha256 }}
+        run: |
+          (cd candidate && sha256sum -c SHA256SUMS)
+          python3 source/tools/release_provenance.py verify candidate --commit "$COMMIT" --version "$VERSION" --sha256 "$SHA256"
+      - name: Privacy and secret gate on the candidate
+        run: |
+          python3 -m pip install --quiet "pyinstaller==6.22.3"
+          python3 source/tools/privacy_check.py --archive candidate/oc-optimize-windows-x64.zip
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tgz" \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
+          mkdir "$RUNNER_TEMP/bundle" && unzip -q candidate/oc-optimize-windows-x64.zip -d "$RUNNER_TEMP/bundle"
+          "$RUNNER_TEMP/gitleaks" dir "$RUNNER_TEMP/bundle" --config source/.gitleaks.toml --redact --no-banner
+      - name: Source archive of the same commit
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          src="oc-optimize-$VERSION-source.zip"
+          git -C source archive --format=zip --prefix="oc-optimize-$VERSION/" -o "../candidate/$src" HEAD
+          python3 source/tools/privacy_check.py --archive "candidate/$src"
+          cd candidate
+          [ -n "$(tail -c1 SHA256SUMS)" ] && echo >> SHA256SUMS
+          sha256sum "$src" >> SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Create a draft pre-release (never replaces anything)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          notes="source/docs/RELEASE_NOTES_$VERSION.md"
+          test -f "$notes"
+          # Never overwrites: if the tag or release appeared meanwhile, this fails.
+          gh release create "v$VERSION" \
+            candidate/oc-optimize-windows-x64.zip "candidate/oc-optimize-$VERSION-source.zip" \
+            candidate/SHA256SUMS candidate/provenance.json \
+            --repo "$GITHUB_REPOSITORY" --target "$COMMIT" --draft --prerelease \
+            --title "OC Optimize $VERSION" --notes-file "$notes"

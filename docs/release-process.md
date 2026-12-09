@@ -44,10 +44,33 @@ not by the zip hash.
    `benchmark`, `estimate`, `self-test` (real watchdog process) and `doctor`
    (manifest and interface); a guarded power-limit write must be refused.
 4. Privacy workflow on every push and pull request (`privacy.yml`).
-5. Release job (tags only): `sha256sum -c`, `tools/privacy_check.py --archive`
-   on the bundle and source zip (it reads inside the PyInstaller archives),
-   Gitleaks over the unpacked bundle, then the release is created with
-   `oc-optimize-windows-x64.zip`, the source zip and `SHA256SUMS`.
+5. Every candidate carries `provenance.json` (schema `oc-optimize-provenance/1`:
+   version, full source commit, zip name, SHA-256 and size), written by
+   `build-windows.ps1` and checked by `tools/release_provenance.py verify`.
+   The CI artifact (`oc-optimize-windows-x64`: zip, `SHA256SUMS`,
+   `provenance.json`) is kept 30 days.
+6. On Windows with PySide6 installed, a skipped GUI or frozen-job-host test
+   fails the job: skipped is not passed. (The plain Python jobs have no
+   PySide6 and report those tests as skipped; that is expected there.)
+
+Tags and releases **do not** start a build. Nothing in CI uploads to a
+release, and no workflow uses `--clobber`
+(`tests/test_release_provenance.py` enforces this).
+
+## Candidate lifecycle
+
+| Stage | What happens | Where |
+|---|---|---|
+| Build | `ci.yml` (push, pull request or manual run) builds the zip and writes `SHA256SUMS` and `provenance.json` | CI artifact of that run |
+| Verify | The checks below on **that** zip; `VERIFICATION.md` records run id, commit and SHA-256 | Maintainer |
+| Approve | The maintainer decides to publish that exact SHA-256 | Maintainer |
+| Publish | `release.yml`, started by hand with version, run id, SHA-256 and commit: downloads the artifact of that run, checks bytes, provenance and commit, refuses a version that already has a release or tag (with or without `v`), runs the privacy gates, and creates a **draft** pre-release `v<version>` | GitHub Actions, then github.com |
+| Release | The maintainer reviews the draft and publishes it | github.com |
+
+A published version is never rebuilt or replaced. A fix means a new version.
+0.2.0-alpha.1 predates this process: it was published from the locally
+verified zip under the tag `0.2.0-alpha.1` (no `v`), so that the old
+tag-triggered job could not rebuild it.
 
 ## Local release checklist
 
@@ -63,8 +86,11 @@ not by the zip hash.
    the result of each check above with its log. Results describe that zip
    only; any rebuild needs a new record.
 6. Release notes in `docs/RELEASE_NOTES_<version>.md`, README status line.
-7. Tag `v<version>` and push the tag; CI publishes. Publishing needs the
-   maintainer's explicit go-ahead.
+7. Start **Publish release** (`release.yml`) with the version, the
+   Verification run id, the approved SHA-256 and the commit; review the
+   draft; publish it. Publishing needs the maintainer's explicit go-ahead.
+   For a locally built candidate, `python tools/release_provenance.py verify
+   dist --commit <sha> --version <v> --sha256 <hex>` before anything else.
 
 ## Checksums
 

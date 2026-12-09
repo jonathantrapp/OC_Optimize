@@ -1,12 +1,13 @@
 name: Verification
 
+# Builds and verifies release candidates. It never publishes: publishing is
+# release.yml, started by hand with the hash of a candidate verified here.
+# (Tags and releases deliberately do not trigger a rebuild.)
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
-  release:
-    types: [published]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -25,6 +26,8 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Unit, fault-injection and mock-hardware tests (no NVIDIA hardware)
+        # PySide6 is not installed here, so the GUI tests report "skipped" in
+        # this job; they run (and must not skip) in native-windows below.
         run: python -m unittest discover -s tests -v
       - name: Exercise the command-line workflow
         run: |
@@ -60,17 +63,26 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install -r packaging/requirements-build.txt
-          ./packaging/build-windows.ps1 -Native "$env:RUNNER_TEMP/native" -Out dist -Work "$env:RUNNER_TEMP/pyinstaller"
+          ./packaging/build-windows.ps1 -Native "$env:RUNNER_TEMP/native" -Out dist -Work "$env:RUNNER_TEMP/pyinstaller" -Commit $env:GITHUB_SHA
+          python tools/release_provenance.py verify dist --commit $env:GITHUB_SHA
+          if ($LASTEXITCODE) { throw 'Candidate provenance does not verify' }
       - name: Desktop app tests from source and through the frozen job host
         shell: pwsh
         env:
           QT_QPA_PLATFORM: offscreen
         run: |
-          python -m unittest tests.test_gui -v
-          if ($LASTEXITCODE) { throw 'GUI tests failed' }
+          # A skipped GUI test is not a passed one: PySide6 is installed here, so none may skip.
+          $out = python -m unittest tests.test_gui tests.test_followup_fixes tests.test_privilege tests.test_gate_hint -v 2>&1 | Out-String
+          $code = $LASTEXITCODE
+          $out
+          if ($code) { throw 'GUI tests failed' }
+          if ($out -match '\.\.\. skipped ''') { throw 'GUI tests were skipped although PySide6 is installed' }
           $env:OC_OPTIMIZE_FROZEN_HOST = (Resolve-Path 'dist/bundle/oc-optimize/oc-optimize-host.exe').Path
-          python -m unittest tests.test_gui.EmulatedJobTests -v
-          if ($LASTEXITCODE) { throw 'Frozen job host failed the emulated jobs' }
+          $out = python -m unittest tests.test_gui.EmulatedJobTests -v 2>&1 | Out-String
+          $code = $LASTEXITCODE
+          $out
+          if ($code) { throw 'Frozen job host failed the emulated jobs' }
+          if ($out -match '\.\.\. skipped ''') { throw 'Frozen job host tests were skipped' }
           $p = Start-Process 'dist/bundle/oc-optimize/OC Optimize.exe' -ArgumentList '--render', "$env:RUNNER_TEMP/pages", '--work', "$env:RUNNER_TEMP/gui" -PassThru -Wait
           if ($p.ExitCode -or (Get-ChildItem "$env:RUNNER_TEMP/pages" -Filter *.png).Count -lt 8) { throw 'Frozen GUI did not render its pages' }
       - name: Smoke-test the bundle without a GPU
@@ -100,61 +112,18 @@ jobs:
           if ($LASTEXITCODE -ne 2) { throw 'Guarded interface accepted a power-limit write' }
           & dist/bundle/native/cli-stressor-cuda-rs.exe --help | Out-Null
           if ($LASTEXITCODE) { throw 'Stressor failed to start' }
-      - name: Checksums
+      - name: Checksums and provenance
         shell: pwsh
-        run: Get-Content dist/SHA256SUMS
+        run: |
+          Get-Content dist/SHA256SUMS
+          Get-Content dist/provenance.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
+          # The candidate: release.yml publishes exactly these bytes, by run id and hash.
           name: oc-optimize-windows-x64
           path: |
             dist/oc-optimize-windows-x64.zip
             dist/SHA256SUMS
+            dist/provenance.json
           if-no-files-found: error
-
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [python, native-linux, native-windows]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          path: source
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: oc-optimize-windows-x64
-      - name: Privacy and secret gate on the release bundle
-        run: |
-          sha256sum -c SHA256SUMS
-          # PyInstaller's archive readers let the check look inside oc-optimize.exe (PYZ modules).
-          python3 -m pip install --quiet "pyinstaller==6.22.3"
-          python3 source/tools/privacy_check.py --archive oc-optimize-windows-x64.zip
-          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tgz" \
-            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
-          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $RUNNER_TEMP/gitleaks.tgz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/gitleaks.tgz" -C "$RUNNER_TEMP" gitleaks
-          mkdir "$RUNNER_TEMP/bundle" && unzip -q oc-optimize-windows-x64.zip -d "$RUNNER_TEMP/bundle"
-          "$RUNNER_TEMP/gitleaks" dir "$RUNNER_TEMP/bundle" --config source/.gitleaks.toml --redact --no-banner
-      - name: Publish the release assets
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          sha256sum -c SHA256SUMS
-          src="oc-optimize-$GITHUB_REF_NAME-source.zip"
-          git -C source archive --format=zip --prefix="oc-optimize-$GITHUB_REF_NAME/" -o "../$src" HEAD
-          python3 source/tools/privacy_check.py --archive "$src"
-          # Older Windows builds wrote CRLF without a final newline; current ones end with LF.
-          [ -n "$(tail -c1 SHA256SUMS)" ] && echo >> SHA256SUMS
-          sha256sum "$src" >> SHA256SUMS
-          sha256sum -c SHA256SUMS
-          # A release made on github.com already exists: attach the assets to it.
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" oc-optimize-windows-x64.zip "$src" SHA256SUMS \
-              --repo "$GITHUB_REPOSITORY" --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" oc-optimize-windows-x64.zip "$src" SHA256SUMS \
-              --repo "$GITHUB_REPOSITORY" --prerelease \
-              --title "OC Optimize $GITHUB_REF_NAME" \
-              --notes "Not hardware-validated. Requires supervised hardware validation before use: see docs/windows-validation.md."
-          fi
+          retention-days: 30
