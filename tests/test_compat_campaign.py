@@ -9,6 +9,7 @@
 """
 
 import json
+import os
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -131,6 +132,25 @@ class FaultCampaignTests(EmulatorCase):
         self.assertNotIn("pending", self.states(session))
         load = self.emu.read()["load"]
         self.assertFalse(load and gpu.alive(load["pid"]), "hung stressor left running")
+
+    def test_a_locked_workload_log_never_replaces_the_hang_outcome(self):
+        # If the workload's temp folder cannot be deleted (a log still locked),
+        # the trial must still end as hung, at verified stock; the cleanup
+        # problem is secondary and is recorded, not raised.
+        session = self.session()
+        self.emu.update(faults={"hang_stressor": True})
+        real_unlink = os.unlink
+
+        def unlink(path, *args, **kwargs):
+            if os.path.basename(str(path)) == "stderr.log":
+                raise PermissionError(32, "The process cannot access the file", str(path))
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(hardware, "WORKLOAD_GRACE_S", 2), patch("os.unlink", unlink), \
+                self.assertRaisesRegex(ControlFailure, "hung past its deadline"):
+            session.trial(TrialSpec("trial", "pstate", ("cuda@3",), 3, core_mhz=30))
+        self.assert_stock()
+        self.assertNotIn("pending", self.states(session))
 
     def test_corrupted_journal_is_refused_unchanged_and_nothing_is_written(self):
         garbage = b"SQLite format 3\x00" + bytes(range(256)) * 16

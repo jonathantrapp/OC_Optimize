@@ -29,7 +29,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from statistics import median
 
-from . import __version__, memtest, vfcurve
+from . import __version__, memtest, proctree, vfcurve
 from .devices import RTX_3070_FE
 from .devices import classify as classify_gpu
 from .model import ScanError
@@ -580,6 +580,20 @@ class NullWatchdog:
         pass
 
 
+@contextmanager
+def _workload_folder(record):
+    """A workload's temporary folder. Deleting it is retried briefly; if it
+    still fails, the failure is recorded on the trial as a secondary problem
+    and never replaces the workload's own outcome."""
+    folder = tempfile.mkdtemp(prefix="oc-optimize-")
+    try:
+        yield folder
+    finally:
+        problem = proctree.remove_tree(folder)
+        if problem:
+            record.setdefault("cleanup_failures", []).append(problem)
+
+
 class HardwareSession:
     """One supervised controller bound to one GPU UUID and one journal."""
 
@@ -889,7 +903,7 @@ class HardwareSession:
         seconds = seconds or spec.seconds
         grace = WORKLOAD_GRACE_S if grace is None else grace
         samples = []
-        with tempfile.TemporaryDirectory(prefix="oc-optimize-") as folder:
+        with _workload_folder(record) as folder:
             temp = Path(folder)
             verdict_path = temp / "verdict.json"
             external = workload.program == "memtest"
@@ -911,8 +925,9 @@ class HardwareSession:
                 if external:
                     process = memtest.start(command, temp, log, err)
                 else:
-                    process = subprocess.Popen(command, stdout=log, stderr=err, cwd=temp,
-                                               env={**os.environ, **workload.env})
+                    process = proctree.ProcessTree.start(command, stdout=log, stderr=err, cwd=temp,
+                                                         env={**os.environ, **workload.env})
+                primary = None
                 try:
                     # Arm with the pid, then re-check: a trip between process
                     # creation and arming must still stop this stressor.
@@ -936,15 +951,27 @@ class HardwareSession:
                                             require_hotspot=self.baseline.idle.get("hotspot_c") is not None,
                                             require_memory=bool(spec.memory_mhz))
                         self.sleep(SAMPLE_INTERVAL_S)
-                except BaseException:
+                except BaseException as exc:
+                    primary = exc
                     record["native_failure"] = {"command": command, "returncode": process.poll()}
                     raise
                 finally:
-                    if process.poll() is None:
-                        memtest.kill_tree(process.pid) if external else process.kill()
-                        process.wait(timeout=10)
-                    if external:
-                        memtest.release(process)
+                    # End the whole process tree and confirm it is gone: a
+                    # descendant can outlive the direct child and keep running
+                    # (and keep its inherited log handles open).
+                    try:
+                        ended = process.end() if process.poll() is None else process.wait_exited()
+                    except OSError as exc:
+                        ended = False
+                        record["process_tree_error"] = f"{type(exc).__name__}: {exc}"
+                    finally:
+                        memtest.release(process) if external else process.close()
+                    if not ended:
+                        record["process_tree_unconfirmed"] = True
+                        message = "The workload's process tree was not confirmed to have exited"
+                        if primary is None:
+                            raise ControlFailure(message)
+                        primary.add_note(message)
                     if "native_failure" in record:
                         record["native_failure"].update(native_output(temp, command, process.returncode))
             try:

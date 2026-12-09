@@ -42,50 +42,86 @@ def initial_state(**overrides):
 
 
 class State:
-    def __init__(self, path):
+    """Exclusive access to the emulator state file across processes.
+
+    The lock is an OS byte-range lock (LockFile on Windows, flock elsewhere) on a
+    lock file that is never deleted. The OS drops the lock when its holder exits
+    or is killed, so there is no stale-lock detection, no PID-reuse ambiguity and
+    no delete/recreate window in which two processes could both believe they
+    hold the lock (the previous O_EXCL lock file had all three)."""
+
+    def __init__(self, path, timeout=10):
         self.path = Path(path)
         self.lock = self.path.with_suffix(".lock")
+        self.timeout = timeout
+        self.handle = None
 
     def __enter__(self):
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + self.timeout
         while True:
-            try:
-                self.fd = os.open(self.lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(self.fd, str(os.getpid()).encode())
+            handle = _open_lock_file(self.lock)
+            if _try_lock(handle):
+                self.handle = handle
                 break
-            except (FileExistsError, PermissionError):
-                # Windows reports a lock file that is pending deletion as
-                # PermissionError rather than FileExistsError.
-                if _stale(self.lock):
-                    # The holder was killed (watchdog timeout, killed job
-                    # host). State writes are atomic replaces, so the file
-                    # holds a complete state either way.
-                    try:
-                        os.unlink(self.lock)
-                    except OSError:
-                        pass
-                    continue
-                if time.monotonic() > deadline:
-                    raise TimeoutError("emulator state lock") from None
-                time.sleep(.002)
-        self.data = json.loads(_retry(self.path.read_text))
+            handle.close()
+            if time.monotonic() > deadline:
+                raise TimeoutError("emulator state lock")
+            time.sleep(.002)
+        try:
+            self.data = json.loads(_retry(self.path.read_text))
+        except BaseException:
+            self._release()
+            raise
         return self.data
 
     def __exit__(self, *exc):
-        temp = self.path.with_suffix(".tmp")
-        temp.write_text(json.dumps(self.data))
-        _retry(lambda: os.replace(temp, self.path))
-        os.close(self.fd)
-        _retry(lambda: os.unlink(self.lock))
+        try:
+            temp = self.path.with_suffix(".tmp")
+            temp.write_text(json.dumps(self.data))
+            _retry(lambda: os.replace(temp, self.path))
+        finally:
+            self._release()
+
+    def _release(self):
+        handle, self.handle = self.handle, None
+        if handle is not None:
+            try:
+                _unlock(handle)
+            finally:
+                handle.close()
 
 
-def _stale(lock):
-    """True when the lock file names a process that no longer runs."""
+def _open_lock_file(path):
+    # A scanner can briefly refuse opening a file that was just written.
+    return _retry(lambda: open(path, "a+b"))
+
+
+def _try_lock(handle):
     try:
-        pid = int(lock.read_text() or 0)
-    except (OSError, ValueError):
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
         return False
-    return pid > 0 and not alive(pid)
+    return True
+
+
+def _unlock(handle):
+    if os.name == "nt":
+        import msvcrt
+
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 def _retry(action, seconds=5):

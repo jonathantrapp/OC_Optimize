@@ -85,32 +85,42 @@ def metrics(text, gpu_name=None):
 
 
 def start(command, folder, log, err):
+    """memtest_vulkan in a contained process tree (its worker outlives the
+    parent; see proctree)."""
+    from .proctree import ProcessTree, TreeError
+
     flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-    process = subprocess.Popen(command, cwd=folder, stdin=subprocess.PIPE, stdout=log, stderr=err,
-                               creationflags=flags)
-    process.job = _contain(process)
-    return process
+    try:
+        return ProcessTree.start(command, cwd=folder, stdin=subprocess.PIPE, stdout=log, stderr=err,
+                                 creationflags=flags)
+    except TreeError as exc:
+        raise ControlFailure(f"Could not contain memtest_vulkan in a job object: {exc}") from exc
 
 
 def stop(process):
     """Ask memtest_vulkan to finish and print its verdict."""
     if process.poll() is not None:
         return
-    process.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
+    child = getattr(process, "process", process)
+    child.send_signal(signal.CTRL_BREAK_EVENT if os.name == "nt" else signal.SIGINT)
     try:
-        process.stdin.write(b"\n")  # its "press any key" prompt
-        process.stdin.flush()
+        child.stdin.write(b"\n")  # its "press any key" prompt
+        child.stdin.flush()
     except OSError:
         pass
 
 
 def release(process):
     """Close the job object: Windows kills any process still in it."""
-    if process.stdin is not None:
+    child = getattr(process, "process", process)
+    if child.stdin is not None:
         try:
-            process.stdin.close()
+            child.stdin.close()
         except OSError:
             pass
+    if hasattr(process, "close"):
+        process.close()
+        return
     job = getattr(process, "job", None)
     if job:
         ctypes.windll.kernel32.CloseHandle(job)
