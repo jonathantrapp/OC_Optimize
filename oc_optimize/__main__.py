@@ -13,6 +13,7 @@ from .model import Limits, ScanError, finite_number
 from .report import export_report
 from .store import Journal, connect
 from .hardware import EXPECTED_DRIVER
+from .profiles import DEFAULT_MARGIN_MHZ
 from .safety import FACTORY_BOARD_W, MAX_VOLTAGE_MV
 from .watchdog import exclusive_writer
 from .workloads import WORKLOADS
@@ -130,7 +131,8 @@ def parser():
         if name in ("hardware-vf-scan", "hardware-vram-scan"):
             command.add_argument("--resume", metavar="CAMPAIGN")
             command.add_argument("--max-trials", type=int, default=200 if name == "hardware-vf-scan" else 40)
-            command.add_argument("--margin-mhz", type=int, default=30 if name == "hardware-vf-scan" else 50)
+            command.add_argument("--margin-mhz", type=int, default=DEFAULT_MARGIN_MHZ if name == "hardware-vf-scan" else 50,
+                                 help="Safety margin below the highest offset that passed (default: %(default)s)")
         if name == "hardware-vf-scan":
             command.add_argument("--min-mv", type=float, default=700)
             command.add_argument("--max-mv", dest="max_mv_scan", type=float,

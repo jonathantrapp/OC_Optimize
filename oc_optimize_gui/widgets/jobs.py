@@ -15,6 +15,7 @@ from ..provenance import Provenance
 from .common import Badge, StatusChip, button, label
 
 MAX_LINES = 5000
+ERROR_PREFIX = "OC Optimize: "  # how the backend prints the reason it stopped
 FAIL_WORDS = re.compile(r"\b(fail|failed|error|refused|latched|tripped|aborted|rejected|exceeded)\b", re.I)
 PASS_WORDS = re.compile(r"\b(passed|completed|saved|verified)\b", re.I)
 
@@ -42,6 +43,7 @@ class JobConsole(QWidget):
         self.mine = False
         self.spec = None
         self.lines = 0
+        self.reason = ""
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(theme.XS)
@@ -122,6 +124,7 @@ class JobConsole(QWidget):
             return
         self.log.clear()
         self.lines = 0
+        self.reason = ""
         self._label_toggle()
         self.state.set("running", spec.title)
         self.activity.setText("Starting the backend…")
@@ -137,6 +140,8 @@ class JobConsole(QWidget):
     def _line(self, text, stream):
         if not self.mine:
             return
+        if text.startswith(ERROR_PREFIX):
+            self.reason = text.removeprefix(ERROR_PREFIX).strip()
         p = theme.current()
         fmt = QTextCharFormat()
         color = p.text_dim if stream == "host" else p.text
@@ -190,8 +195,8 @@ class JobConsole(QWidget):
             self.state.set("inconclusive", f"{spec.title}: stopped; stock restored by the backend")
         else:
             self.state.set("fail", f"{spec.title}: failed (exit {code})")
-            self.activity.setText("The backend's reason is in the output below. Diagnostics → Recover if the "
-                                  "e-stop latched.")
+            self.activity.setText((self.reason or "The backend's reason is in the output below.")
+                                  + "\nIf the emergency stop is on, use Diagnostics → Recover.")
             if not self.expanded:
                 self.set_expanded(True)
         self._line(f"Exit code {code} after {seconds:.0f} s", "host")

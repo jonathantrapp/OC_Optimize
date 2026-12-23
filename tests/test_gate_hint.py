@@ -43,6 +43,20 @@ class GateFailureNoteTests(unittest.TestCase):
                                        "error": "Invalid telemetry: hotspot sensor disappeared during the trial"}))
         self.assertIn("Close other monitoring or tuning tools", note)
 
+    def test_force_p2_names_the_driver_setting(self):
+        from oc_optimize.hardware import force_p2_message
+
+        note = gate_failure_note(gate({"name": "stock baseline and references", "ok": False,
+                                       "error": force_p2_message("vram", ["P2"])}))
+        self.assertIn("CUDA - Force P2 State", note)
+        self.assertIn("NVIDIA Profile Inspector", note)
+
+    def test_only_a_driver_reset_is_called_one(self):
+        note = gate_failure_note(gate({"name": "x", "ok": False, "error": "The driver V/F table changed"}))
+        self.assertNotIn("driver reset during", note)
+        note = gate_failure_note(gate({"name": "x", "ok": False, "error": "New Windows display-driver reset event"}))
+        self.assertIn("driver reset during", note)
+
     def test_unknown_reason_falls_back_to_history(self):
         note = gate_failure_note(gate({"name": "journal recovery", "ok": False, "error": "something odd"}))
         self.assertEqual(note, f"Failed at “journal recovery”: something odd. {DEFAULT_ADVICE}")

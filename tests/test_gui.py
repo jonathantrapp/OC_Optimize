@@ -417,6 +417,121 @@ class SafetyWiringTests(unittest.TestCase):
         self.assertLess(DAILY, UNTESTED)
         self.assertLess(REVOKED, UNSTABLE)
 
+    def test_a_validation_that_hit_a_limit_is_not_called_a_failure(self):
+        from oc_optimize_gui.services.profiles import REVOKED, UNTESTED, ProfileEntry, standing
+
+        def entry(*outcomes):
+            return ProfileEntry(Path("a.json"), {"tier": "extended", "validation": [
+                {"outcome": o, "at": "2026-12-02T10:00:00", "fault": f"why {o}"} for o in outcomes]})
+
+        for outcome in ("limit", "inconclusive", "control_failure"):
+            rank, kind, label, reason = standing(entry(outcome))
+            self.assertEqual((rank, kind, label), (UNTESTED, "warn", "Stopped early"))
+            self.assertIn(f"why {outcome}", reason)
+        # A crash stays on record until a later run passes.
+        for history in (("driver_reset",), ("unstable",), ("driver_reset", "limit")):
+            self.assertEqual(standing(entry(*history))[:2], (REVOKED, "fail"), history)
+
+    def test_the_optimize_page_opens_after_the_first_safety_check(self):
+        # The backend creates the results table with the first result, so after a
+        # first gate the journal exists without it.
+        from oc_optimize.hardware import journal
+        from oc_optimize_gui.pages.optimize import OptimizePage
+
+        s = self.session()
+        with journal(s.job_journal()):
+            pass
+        self.assertEqual(s.reader().results(), [])
+        page = OptimizePage(s)
+        self.addCleanup(page.deleteLater)
+        self.assertEqual(page.step_state["vf"].kind, "pending")
+
+    def test_the_stability_step_is_done_only_when_a_profile_passed(self):
+        from oc_optimize_gui.services.profiles import validation_state
+
+        def result(name, outcome, tier="extended", fault=None):
+            return {"payload": {"outcome": outcome, "profile": {
+                "name": name, "tier": tier, "validation": [{"outcome": outcome, "fault": fault}]}},
+                "created": "2026-12-02T10:00:00"}
+
+        self.assertEqual(validation_state([])[0], "pending")
+        for outcome in ("driver_reset", "unstable"):
+            self.assertEqual(validation_state([result("a", outcome)])[0], "fail", outcome)
+        kind, text = validation_state([result("a", "limit", fault="Hotspot reached the 93 °C stop threshold")])
+        self.assertEqual(kind, "warn")
+        self.assertIn("Hotspot reached", text)
+        self.assertEqual(validation_state([result("a", "passed")])[0], "warn", "a shortened pass is not the full plan")
+        done = result("a", "passed", "daily-candidate")
+        self.assertEqual(validation_state([done])[0], "pass")
+        self.assertEqual(validation_state([result("a", "driver_reset"), done])[0], "fail", "newest first")
+        self.assertEqual(validation_state([result("b", "driver_reset"), done])[0], "pass", "another profile passed")
+
+    def test_default_margins_exceed_the_margin_that_hung_in_games(self):
+        from oc_optimize.__main__ import parser
+        from oc_optimize.profiles import DEFAULT_MARGIN_MHZ
+        from oc_optimize_gui.pages.optimize import GOALS
+        from oc_optimize_gui.services.commands import VfParams
+
+        self.assertGreater(DEFAULT_MARGIN_MHZ, 45)
+        gpu = "GPU-12345678-abcd-1234-abcd-1234567890ab"
+        cli = parser().parse_args(["hardware-vf-scan", "--gpu", gpu]).margin_mhz
+        self.assertEqual({cli, VfParams().margin_mhz, *(p.margin_mhz for _t, _d, p in GOALS.values())},
+                         {DEFAULT_MARGIN_MHZ})
+
+    def test_an_interrupted_scan_can_be_resumed_with_its_own_settings(self):
+        from oc_optimize_gui.services.commands import Commands
+        from oc_optimize_gui.services.journal import resumable_scan
+
+        gpu, binding = "GPU-1", {"app_version": "x"}
+        config = {"kind": "vf", "gpu": "gpu-1", "binding": binding, "margin_mhz": 30, "config": {
+            "min_mv": 700, "max_mv": 1062.5, "voltage_points": 8, "voltages": [], "offset_min_mhz": -150,
+            "offset_max_mhz": 150, "screen_seconds": 30, "confirm_seconds": 120, "max_trials": 200}}
+        gate = {"passed": True, "binding": binding}
+        campaigns = [{"id": "c1", "created": "2026-12-02T10:00:00", "kind": "vf", "gpu": "gpu-1", "config": config}]
+        found = resumable_scan(campaigns, [], gate, gpu)
+        self.assertEqual(found["id"], "c1")
+        self.assertIsNone(resumable_scan(campaigns, [{"campaign": "c1", "kind": "vf"}], gate, gpu), "it finished")
+        self.assertIsNone(resumable_scan(campaigns, [], {**gate, "passed": False}, gpu))
+        self.assertIsNone(resumable_scan(campaigns, [], {**gate, "binding": {"app_version": "y"}}, gpu),
+                          "the backend refuses another configuration")
+        self.assertIsNone(resumable_scan(campaigns, [], gate, "GPU-2"))
+        newer = {**campaigns[0], "id": "c2", "created": "2026-12-03T10:00:00"}
+        self.assertIsNone(resumable_scan([newer, *campaigns], [{"campaign": "c2", "kind": "vf"}], gate, gpu),
+                          "a finished newer scan supersedes it")
+        args = Commands(self.session()).resume_vf(found).args
+        for flag, value in (("--resume", "c1"), ("--margin-mhz", "30"), ("--max-mv", "1062.5"),
+                            ("--offset-min-mhz", "-150")):
+            self.assertEqual(args[args.index(flag) + 1], value)
+
+    def test_equal_settings_resume_and_a_refusal_names_what_differs(self):
+        from oc_optimize.campaigns import config_sha, register_campaign
+        from oc_optimize.hardware import journal
+        from oc_optimize.model import ScanError
+        from oc_optimize.vf import VfConfig
+
+        def config(**changes):
+            return {"kind": "vf", "config": VfConfig(**changes).__dict__}
+
+        self.assertEqual(config_sha(config(min_mv=700, max_mv=1000)), config_sha(config(min_mv=700.0, max_mv=1000.0)))
+        with journal(self.work / "c.sqlite3") as db:
+            register_campaign(db, "c1", config(), resume=False)
+            register_campaign(db, "c1", config(min_mv=700.0), resume=True)
+            with self.assertRaisesRegex(ScanError, r"differs in config, screen_seconds\)"):
+                register_campaign(db, "c1", config(screen_seconds=40), resume=True)
+
+    def test_a_failed_job_shows_the_backends_reason(self):
+        from types import SimpleNamespace
+
+        from oc_optimize_gui.widgets.jobs import JobConsole
+
+        console = JobConsole(self.session(), collapsible=True, collapsed=True)
+        self.addCleanup(console.deleteLater)
+        spec = SimpleNamespace(title="Gate", command="x", estimate_s=None)
+        console._started(spec)
+        console._line("OC Optimize: Stock check failed: curve offsets are set", "out")
+        console._finished(spec, 1, 3)
+        self.assertIn("Stock check failed: curve offsets are set", console.activity.text())
+
     def test_benchmark_scope_drops_rows_that_did_not_record_the_field(self):
         from oc_optimize_gui.pages.benchmarks import compatible, normalize_score
 
@@ -583,6 +698,46 @@ class EmulatedJobTests(unittest.TestCase):
         # The stock reference already overheats, so nothing is ever offset.
         self.assertIn("78 °C stop threshold", out)  # also: UTF-8 end to end
         self.assertNotEqual(trial.returncode, 0)
+        self.assert_stock()
+
+    def test_the_app_resumes_an_interrupted_scan_without_repeating_probes(self):
+        from oc_optimize.emulator.support import GPU
+        from oc_optimize_gui.services.commands import Commands
+        from oc_optimize_gui.services.journal import JournalReader, resumable_scan
+        from oc_optimize_gui.session import simulated_session
+
+        code, out = self.run_job("hardware-integration-test", "--gpu", GPU, "--supervised",
+                                 "--out", str(self.dir / "g.json"))
+        self.assertEqual(code, 0, out[-1500:])
+        scan = self.host("hardware-vf-scan", "--gpu", GPU, "--supervised", "--voltage-points", "2",
+                         "--offset-min-mhz", "-30", "--offset-max-mhz", "30", "--screen-seconds", "20",
+                         "--confirm-seconds", "20", "--out", str(self.dir / "vf.json"))
+        self.wait_for_screening(scan)
+        self.wait_for_screening(scan)  # the second probe starts: the first is finished
+        scan.stdin.write("stop\n")
+        scan.stdin.flush()
+        scan.stdin.close()
+        scan.stdout.read()
+        scan.wait(timeout=300)
+
+        reader = JournalReader(self.dir / "emulated.sqlite3")
+        gate = reader.gates()[0]
+        found = resumable_scan(reader.campaigns(), reader.results(), gate, GPU)
+        self.assertIsNotNone(found)
+        before = {t.id for t in reader.trials() if t.campaign == found["id"] and t.state != "pending"}
+        self.assertGreaterEqual(reader.finished_probes(found["id"]), 1)
+        with tempfile.TemporaryDirectory() as other:
+            session = simulated_session(work=other)
+            try:
+                args = Commands(session).resume_vf(found).args
+            finally:
+                session.close()
+        args[args.index("--out") + 1] = str(self.dir / "vf.json")
+        code, out = self.run_job("hardware-vf-scan", *args, "--supervised")
+        self.assertEqual(code, 0, out[-2000:])
+        self.assertIn(found["id"], out)
+        self.assertTrue(before <= {t.id for t in reader.trials()})
+        self.assertIsNone(resumable_scan(reader.campaigns(), reader.results(), gate, GPU), "finished now")
         self.assert_stock()
 
     def test_diagnostic_export_through_the_host_is_read_only_and_sanitized(self):

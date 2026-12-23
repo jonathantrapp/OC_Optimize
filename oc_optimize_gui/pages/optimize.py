@@ -14,10 +14,12 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog
                                QStackedWidget, QVBoxLayout, QWidget)
 
 from oc_optimize import budget
+from oc_optimize.profiles import DEFAULT_MARGIN_MHZ
 
 from .. import theme
 from ..services.commands import Commands, VfParams, VramParams
-from ..services.profiles import discover
+from ..services.journal import resumable_scan
+from ..services.profiles import discover, validation_state
 from ..widgets.common import FitScrollArea, Panel, Sheet, StatusChip, button, label
 from ..widgets.jobs import JobConsole, confirm_and_run
 from .base import Page
@@ -25,14 +27,13 @@ from .optimize_guided import GuidedFlow
 
 GOALS = {
     "performance": ("Maximum performance", "Full voltage range up to the measured stock peak; flat cap at the top bin.",
-                    VfParams(min_mv=700, voltage_points=8, offset_min_mhz=-150, offset_max_mhz=150, margin_mhz=30)),
+                    VfParams(min_mv=700, voltage_points=8, offset_min_mhz=-150, offset_max_mhz=150)),
     "efficiency": ("Efficiency (lower voltage cap)",
                    "Characterize the 800–975 mV region where power-limited games run; candidates cap lower.",
-                   VfParams(min_mv=800, max_mv=975, voltage_points=6, offset_min_mhz=-90, offset_max_mhz=150,
-                            margin_mhz=30)),
+                   VfParams(min_mv=800, max_mv=975, voltage_points=6, offset_min_mhz=-90, offset_max_mhz=150)),
     "quick": ("Quick screen", "Four bins, short screens. Finds the region, not a daily profile.",
               VfParams(min_mv=700, voltage_points=4, offset_min_mhz=-60, offset_max_mhz=90, screen_seconds=20,
-                       confirm_seconds=60, margin_mhz=45)),
+                       confirm_seconds=60)),
 }
 
 
@@ -54,6 +55,7 @@ class OptimizePage(Page):
     def __init__(self, session, window=None):
         super().__init__(session, window)
         self.commands = Commands(session)
+        self.resumable, self.resumable_probes = None, 0
         self.subtitle.setText("Supervised characterization → candidate profiles → validation")
         split = QSplitter(Qt.Orientation.Horizontal)
 
@@ -87,7 +89,9 @@ class OptimizePage(Page):
         self.off_max = spin(0, 250, 150, 15, "MHz")
         self.screen = spin(10, 300, 30, 5, "s")
         self.confirm = spin(30, 600, 120, 10, "s")
-        self.margin = spin(0, 300, 30, 15, "MHz")
+        self.margin = spin(0, 300, DEFAULT_MARGIN_MHZ, 15, "MHz")
+        self.margin.setToolTip("Taken off every tested offset. Curves with 30 and 45 MHz passed validation on the "
+                               "RTX 3070 FE and still hung the driver in real use.")
         max_row = QHBoxLayout()
         max_row.addWidget(self.max_auto)
         max_row.addWidget(self.max_mv)
@@ -141,6 +145,11 @@ class OptimizePage(Page):
             desc = label(text, obj="Dim")
             grid.addWidget(desc, r * 2 + 1, 0, 1, 2)
             self.step_state[key], self.step_buttons[key] = chip, run
+            if key == "vf":
+                self.resume_button = button("Resume", lambda: self._run("vf-resume"),
+                                            tip="Continue the interrupted scan with its original settings")
+                self.resume_button.hide()
+                grid.addWidget(self.resume_button, r * 2 + 1, 2)
         grid.setColumnStretch(0, 1)
         steps.body_layout.addLayout(grid)
         self.candidate = QComboBox()
@@ -324,9 +333,12 @@ class OptimizePage(Page):
             found = [r for r in mine if r["kind"] == kind]
             self.step_state[key].set(*(("pass", f"result {found[0]['created'][:16].replace('T', ' ')}") if found
                                        else ("pending", "no result")))
-        validated = [r for r in mine if r["kind"] == "profile-validation"]
-        self.step_state["validate"].set(*(("pass", f"{len(validated)} validation(s)") if validated
-                                          else ("pending", "none")))
+        self.step_state["validate"].set(*validation_state(
+            [r for r in mine if r["kind"] == "profile-validation"
+             and str((r["payload"].get("profile") or {}).get("uuid")).casefold() == self.session.job_gpu.casefold()]))
+        self.resumable = (resumable_scan(reader.campaigns(), results, gate, self.session.job_gpu)
+                          if reader and self.session.writes_allowed else None)
+        self.resumable_probes = reader.finished_probes(self.resumable["id"]) if self.resumable else 0
         profiles = discover([self.session.work / "out" / "profiles", *self.session.profile_dirs])
         own = [e for e in profiles if (e.data.get("uuid") or "").casefold() == self.session.job_gpu.casefold()]
         self.candidate.clear()
@@ -346,6 +358,8 @@ class OptimizePage(Page):
             if key == "validate":
                 enabled = enabled and self.candidate.currentData() is not None
             b.setEnabled(enabled)
+        self.resume_button.setVisible(self.resumable is not None)
+        self.resume_button.setEnabled(self.step_buttons["vf"].isEnabled())
         # Bounds are meaningless on a card that may not be written: lock the
         # form so nobody tunes numbers that can never run.
         for w in (self.goal, self.min_mv, self.max_auto, self.max_mv, self.points, self.off_min, self.off_max,
@@ -380,6 +394,10 @@ class OptimizePage(Page):
             spec = c.vram_scan(self.vram_params())
         elif key == "vf":
             spec = c.vf_scan(self.vf_params())
+        elif key == "vf-resume":
+            if self.resumable is None:
+                return
+            spec = c.resume_vf(self.resumable, self.resumable_probes)
         else:
             entry = self.candidate.currentData()
             if entry is None:

@@ -125,6 +125,9 @@ class JournalReader:
 
     def results(self):
         with self._connect() as c:
+            # The backend creates this table when it saves its first result.
+            if not c.execute("SELECT 1 FROM sqlite_master WHERE name = 'hardware_result'").fetchone():
+                return []
             rows = c.execute("SELECT id, campaign, kind, created, payload FROM hardware_result ORDER BY created DESC").fetchall()
         return [{"id": r[0], "campaign": r[1], "kind": r[2], "created": r[3], "payload": _json(r[4], {})} for r in rows]
 
@@ -145,6 +148,28 @@ class JournalReader:
                         "gpu": cfg.get("gpu"), "driver": cfg.get("driver_version"), "config": cfg})
         return sorted(out, key=lambda c: c.get("created") or "", reverse=True)
 
+    def finished_probes(self, campaign):
+        """Trials of a campaign that a resume replays instead of running again."""
+        with self._connect() as c:
+            return c.execute("SELECT COUNT(*) FROM hardware_trial WHERE json_extract(record, '$.campaign') = ? "
+                             "AND json_extract(record, '$.phase') IN ('vf-screen', 'vf-confirm') "
+                             "AND state IN ('completed', 'rejected', 'inconclusive')", (campaign,)).fetchone()[0]
+
     def pending(self):
         with self._connect() as c:
             return [r[0] for r in c.execute("SELECT id FROM hardware_trial WHERE state = 'pending'").fetchall()]
+
+
+def resumable_scan(campaigns, results, gate, gpu):
+    """The newest V/F campaign on this GPU, if it never produced a result and
+    the backend would still accept it: the current gate has passed with the
+    exact binding (driver, binaries, app version, limits) it was started under."""
+    if not gate or not gate.get("passed"):
+        return None
+    mine = [c for c in campaigns if c.get("kind") == "vf" and (c.get("gpu") or "").casefold() == gpu.casefold()]
+    if not mine:
+        return None
+    newest = max(mine, key=lambda c: c.get("created") or "")
+    if any(r.get("campaign") == newest["id"] and r.get("kind") == "vf" for r in results):
+        return None
+    return newest if newest["config"].get("binding") == gate.get("binding") else None

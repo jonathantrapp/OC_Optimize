@@ -144,6 +144,45 @@ STANDING = {
 }
 
 
+FAILED_OUTCOMES = {"driver_reset": "driver reset", "unstable": "errors under load"}
+
+
+def last_failure(validations):
+    """The most recent validation that showed instability, unless a later one
+    passed. Runs stopped by a limit or a tool problem prove neither."""
+    for v in reversed([v for v in validations or [] if isinstance(v, dict)]):
+        if v.get("outcome") == "passed":
+            return None
+        if v.get("outcome") in FAILED_OUTCOMES:
+            return v
+    return None
+
+
+def validation_state(results):
+    """(kind, text) for the "test stability" step from profile-validation
+    results, newest first. Only a profile whose latest run passed the full
+    plan completes the step."""
+    latest = {}
+    for r in results:
+        latest.setdefault((r["payload"].get("profile") or {}).get("name"), r)
+    if not latest:
+        return "pending", "none"
+    states = []
+    for name, r in latest.items():
+        profile, outcome = r["payload"].get("profile") or {}, r["payload"].get("outcome")
+        fault = str((profile.get("validation") or [{}])[-1].get("fault") or "").rstrip(".")
+        fault = fault if len(fault) <= 90 else fault[:89].rstrip() + "…"
+        if outcome == "passed" and profile.get("tier") == "daily-candidate":
+            states.append(("pass", f"{name} passed {r['created'][:16].replace('T', ' ')}"))
+        elif outcome == "passed":
+            states.append(("warn", f"{name} passed a run that does not count as the full test"))
+        elif outcome in FAILED_OUTCOMES:
+            states.append(("fail", f"{name} failed: {FAILED_OUTCOMES[outcome]}"))
+        else:
+            states.append(("warn", f"{name} stopped early" + (f": {fault}" if fault else "")))
+    return next((s for s in states if s[0] == "pass"), states[0])
+
+
 def standing(entry, evidence=None, applies=True):
     """(rank, kind, label, reason). Unstable and revoked always outrank a
     daily-candidate tier: a recorded driver reset or a failed validation is
@@ -159,17 +198,22 @@ def standing(entry, evidence=None, applies=True):
                 f"Daily candidate revoked {str(last.get('at', ''))[:10]}: validation {last.get('outcome', 'failed')}"
                 + (f" ({last['fault']})" if last.get("fault") else ""))
     last = entry.last_validation or {}
-    if last and last.get("outcome") != "passed":
+    if failed := last_failure(entry.data.get("validation")):
         return (REVOKED, "fail", "Failed validation",
-                f"Last validation {last.get('outcome')} on {str(last.get('at', ''))[:10]}"
-                + (f" ({last['fault']})" if last.get("fault") else ""))
+                f"Validation {failed.get('outcome')} on {str(failed.get('at', ''))[:10]}"
+                + (f" ({failed['fault']})" if failed.get("fault") else ""))
     if not applies:
         return REFERENCE, *STANDING[REFERENCE], "Made on a different GPU; its curve does not apply to this card"
     if entry.tier == "draft" or entry.data.get("mode") == "DRAFT":
         return DRAFT, *STANDING[DRAFT], "Hand-edited draft: the backend refuses to validate it"
+    if last and last.get("outcome") != "passed":
+        return (UNTESTED, "warn", "Stopped early",
+                f"Validation on {str(last.get('at', ''))[:10]} stopped before it could tell"
+                + (f" ({last['fault']})" if last.get("fault") else "") + ": neither a pass nor a failure")
     if entry.tier == "daily-candidate":
         return DAILY, *STANDING[DAILY], ("Passed the full-length validation plan on "
-                                         f"{str(last.get('at', ''))[:10]}; evidence under those tests only")
+                                         f"{str(last.get('at', ''))[:10]}. It can still hang in a game: if it does, "
+                                         "stop using it")
     return UNTESTED, *STANDING[UNTESTED], "No full-length validation pass recorded"
 
 

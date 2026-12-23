@@ -14,6 +14,9 @@ INTERRUPTED = "Stopped before it finished, so nothing was unlocked. Run the safe
 
 # (keywords, advice). First match wins, so the more specific entries come first.
 _ADVICE = (
+    (("not p0",),
+     "Open NVIDIA Profile Inspector, set “CUDA - Force P2 State” to Off in the global profile, click Apply, then "
+     "run it again. You can set it back afterwards."),
     (("start threshold",),
      "The card was already too warm to start. Let it cool down at idle for a few minutes, then run it again."),
     (("hotspot reached", "core reached"),
@@ -24,7 +27,7 @@ _ADVICE = (
      "MSI Afterburner) back to default, then run it again."),
     (("invalid telemetry",),
      "A sensor reading was missing or implausible. Close other monitoring or tuning tools, then run it again."),
-    (("driver", "reset"),
+    (("display-driver reset", "driver reset"),
      "The display driver reset during the check. Make sure no other tool is changing clocks, then run it "
      "again. If it happens again, report it with your diagnostics."),
 )

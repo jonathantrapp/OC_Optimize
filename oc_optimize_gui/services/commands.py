@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from oc_optimize import budget
+from oc_optimize.profiles import DEFAULT_MARGIN_MHZ
 
 from .jobs import JobSpec
 
@@ -25,7 +26,7 @@ class VfParams:
     offset_max_mhz: int = 150
     screen_seconds: int = 30
     confirm_seconds: int = 120
-    margin_mhz: int = 30
+    margin_mhz: int = DEFAULT_MARGIN_MHZ
     max_trials: int = 200
 
 
@@ -79,6 +80,21 @@ class Commands:
                   f"Voltage locks never above the stock loaded peak; profile margin {p.margin_mhz} MHz",
                   f"At most {p.max_trials} trials"]
         return self._spec("V/F characterization", "hardware-vf-scan", args, bounds, seconds)
+
+    def resume_vf(self, campaign, finished=0):
+        """Continue an interrupted scan with the settings stored in the journal:
+        the backend refuses to resume with any other."""
+        stored = campaign["config"]
+        p = VfParams(margin_mhz=stored["margin_mhz"], **{k: stored["config"][k] for k in (
+            "min_mv", "max_mv", "voltage_points", "offset_min_mhz", "offset_max_mhz", "screen_seconds",
+            "confirm_seconds", "max_trials")})
+        spec = self.vf_scan(p)
+        spec.title = "V/F characterization (resumed)"
+        voltages = stored["config"].get("voltages")
+        spec.args += ["--resume", campaign["id"], *(["--voltages", *(f"{v:g}" for v in voltages)] if voltages else [])]
+        spec.bounds = [f"Continues the scan started {str(campaign.get('created'))[:16].replace('T', ' ')} with its "
+                       f"original settings; {finished} finished probes are not repeated", *spec.bounds]
+        return spec
 
     def vram_scan(self, p: VramParams):
         args = ["--memory-max-mhz", str(p.memory_max_mhz), "--memory-step-mhz", str(p.memory_step_mhz),

@@ -97,10 +97,11 @@ class GuidedFlow(QWidget):
          "Raises clocks one voltage step at a time under load, backs off at the first error and saves candidate "
          "profiles. Leave the PC alone while it runs."),
         ("validate", "Test candidate stability",
-         "Runs the candidate through whole-curve stress, load changes and a heat soak. A pass is evidence that it "
-         "held under these tests and conditions, not a guarantee for every game, driver or room temperature."),
+         "Runs the candidate through whole-curve stress, load changes and a heat soak. A pass means it held "
+         "under these tests. It can still hang in a game: that has happened with a curve that passed them."),
         ("use", "Use a tested profile",
-         "Profiles that passed are marked on the Profiles page. Nothing is applied at startup; you decide when."),
+         "Profiles that passed are marked on the Profiles page. Nothing is applied at startup; you decide when. "
+         "If one ever hangs or crashes a game, stop using it, whatever its result here."),
     )
 
     def __init__(self, page):
@@ -174,6 +175,14 @@ class GuidedFlow(QWidget):
             row = QHBoxLayout()
             row.setContentsMargins(0, theme.XS, 0, 0)
             row.addWidget(self.goal)
+            row.addStretch(1)
+            return row
+        if key == "vf":
+            self.resume = button("Resume interrupted scan", lambda: self.page._run("vf-resume"),
+                                 tip="Continue with the original settings; finished probes are not repeated")
+            row = QHBoxLayout()
+            row.setContentsMargins(0, theme.XS, 0, 0)
+            row.addWidget(self.resume)
             row.addStretch(1)
             return row
         if key == "validate":
@@ -298,9 +307,14 @@ class GuidedFlow(QWidget):
         vf_note = ("Done: " + page.step_state["vf"].text + "." if vf_done else "Not run yet.")
         if hours and not vf_done:
             vf_note += f" About {hours:.1f} h with this goal (backend estimate)."
+        self.resume.setVisible(page.resumable is not None)
+        self.resume.setEnabled(page.resume_button.isEnabled())
+        if page.resumable is not None and not running:
+            vf_note = (f"A scan started {str(page.resumable.get('created'))[:16].replace('T', ' ')} was interrupted "
+                       f"after {page.resumable_probes} finished probe{'' if page.resumable_probes == 1 else 's'}. Resume it, or start again from the beginning.")
         self.notes["vf"].setText(vf_note if allowed else "")
         self.notes["validate"].setText("" if not allowed else (
-            page.step_state["validate"].text + "." if validated else
+            page.step_state["validate"].text + "." if page.step_state["validate"].kind != "pending" else
             "No candidates for this GPU yet; step 4 creates them." if not has_candidate else "Not run yet."))
         self.candidate.setEnabled(allowed and has_candidate and not running)
         for note in self.notes.values():

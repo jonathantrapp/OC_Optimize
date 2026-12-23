@@ -27,7 +27,10 @@ from .model import ScanError, finite_number
 from .vfcurve import MAX_STEP_MHZ
 from .nvoc import NATIVE_MAX_LOCK_MV, NATIVE_MEMORY_MHZ, NATIVE_POINT_MHZ, UUID, Authorization, utc_now
 
-DEFAULT_MARGIN_MHZ = 30
+# Curves built with 30 and 45 MHz passed validation on the RTX 3070 FE and still
+# hung the driver in real use (December 2026). 75 is two 15 MHz bins above the
+# larger one: a more careful default, not a measured safe margin.
+DEFAULT_MARGIN_MHZ = 75
 MAX_MARGIN_MHZ = 300
 TIERS = ("screening", "extended", "daily-candidate")
 MODES = ("HARDWARE_MEASURED", "EMULATED")
