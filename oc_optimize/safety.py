@@ -30,6 +30,11 @@ class Inconclusive(ScanError):
     a stability failure."""
 
 
+class Unrepresentable(Inconclusive):
+    """The driver's curve normalization would not run the requested point at
+    the requested frequency. Neither a pass nor a stability failure."""
+
+
 class CandidateFailure(ScanError):
     """Ordinary candidate instability: a detector, validation, application or
     throughput failure while the control plane still behaved. Recoverable

@@ -8,8 +8,8 @@ Tiers (each is stated in every exported profile):
                        multi-workload confirmation at its locked voltage.
 * ``daily-candidate``  the complete curve (and memory offset, if any) then
                        passed ``hardware-validate-profile``: unlocked operation
-                       across CUDA, Vulkan, mixed, VRAM and load transitions
-                       plus a heat soak. Still a *candidate*: games and
+                       across CUDA, Vulkan, mixed, VRAM and sudden load drops
+                       to the top of the curve, plus a heat soak. Still a *candidate*: games and
                        benchmarks you rely on need their own validation.
 
 Profiles are data files. OC Optimize never applies a profile at startup and
@@ -21,11 +21,16 @@ import json
 import re
 from pathlib import Path
 
-from .hardware import TrialSpec
+from .budget import LOAD_DROP_CYCLE, LOAD_DROP_CYCLES
+from .hardware import CLOCK_TOLERANCE_MHZ, TrialSpec
 from .model import ScanError, finite_number
+from .vfcurve import MAX_STEP_MHZ
 from .nvoc import NATIVE_MAX_LOCK_MV, NATIVE_MEMORY_MHZ, NATIVE_POINT_MHZ, UUID, Authorization, utc_now
 
-DEFAULT_MARGIN_MHZ = 30
+# Curves built with 30 and 45 MHz hung the driver in real use on the RTX 3070 FE
+# (December 2026; the 45 MHz one after about 90 minutes of clean game play). 75 is two 15 MHz bins above the
+# larger one: a more careful default, not a measured safe margin.
+DEFAULT_MARGIN_MHZ = 75
 MAX_MARGIN_MHZ = 300
 TIERS = ("screening", "extended", "daily-candidate")
 MODES = ("HARDWARE_MEASURED", "EMULATED")
@@ -89,6 +94,15 @@ def build_curve(curve, recommendations, cap_mv, margin_mhz):
         else:
             target = min(target, row["upper_mhz"])
             row["target_mhz"], row["role"] = target, "cap" if i == cap_index else "curve"
+    # The driver lifts any point more than MAX_STEP_MHZ below its upper
+    # neighbour, which would push it past its own evidence. Lower the upper
+    # point instead so the programmed curve is exactly what the driver runs.
+    for previous, row in zip(rows, rows[1:], strict=False):
+        if row["target_mhz"] > previous["target_mhz"] + MAX_STEP_MHZ:
+            row["target_mhz"] = previous["target_mhz"] + MAX_STEP_MHZ
+            row["role"] += f" (step-limited to +{MAX_STEP_MHZ} MHz)"
+    for row in rows[cap_index + 1:]:
+        row["target_mhz"] = rows[cap_index]["target_mhz"]
     for row in rows:
         offset = round(row["target_mhz"] - row["default_mhz"])
         if not NATIVE_POINT_MHZ[0] <= offset <= NATIVE_POINT_MHZ[1]:
@@ -213,6 +227,8 @@ def check_profile(profile):
     rows.sort(key=lambda row: (row["voltage_mv"], row["index"]))
     need(all(a["target_mhz"] <= b["target_mhz"] + .5 for a, b in zip(rows, rows[1:], strict=False)),
          "curve is not non-decreasing in voltage")
+    need(all(b["target_mhz"] - a["target_mhz"] <= MAX_STEP_MHZ + .5 for a, b in zip(rows, rows[1:], strict=False)),
+         f"curve rises more than {MAX_STEP_MHZ} MHz between adjacent points (the driver would lift the lower point)")
     if rows and finite_number(cap_mv) and finite_number(cap_mhz):
         need(all(row["target_mhz"] <= cap_mhz + .5 for row in rows), "a point exceeds the cap frequency")
         at_cap = [row for row in rows if row["voltage_mv"] <= cap_mv]
@@ -235,11 +251,22 @@ def check_profile(profile):
 
 def validation_plan(profile, seconds, soak_minutes):
     plan = [f"cuda@{seconds}", f"vulkan@{seconds}", f"mixed@{seconds}"]
-    plan += ["mixed@10", "idle@5"] * 6  # load transitions
+    plan += [f"{name}@{length}" for name, length in LOAD_DROP_CYCLE] * LOAD_DROP_CYCLES
     if profile.get("memory_offset_mhz"):
         plan.append(f"vram@{seconds}")
     plan.append(f"mixed@{soak_minutes * 60}")  # heat soak
     return tuple(plan)
+
+
+def curve_top_reached(profile, record):
+    """Whether a light load ran at the highest clock of the curve. If not, the
+    load drops never tested the top of the curve. The driver's default plane
+    moves with temperature, so the live curve top counts when it is lower."""
+    top = max(row["target_mhz"] for row in profile["points"])
+    if live := (record.get("readback") or {}).get("configured_curve"):
+        top = min(top, max(mhz for _, mhz in live))
+    return any(s.get("workload") == "light" and (s.get("clock_mhz") or 0) >= top - 2 * CLOCK_TOLERANCE_MHZ
+               for s in record.get("samples") or ())
 
 
 def profile_authorization(profile):
@@ -262,10 +289,13 @@ def validate_profile(session, profile, seconds=180, soak_minutes=20):
         raise ScanError(f"A {profile['mode']} profile cannot be validated with {mode} evidence")
     if profile["uuid"].casefold() != session.driver.gpu.casefold():
         raise ScanError("The profile was characterized on a different GPU")
+    # Offsets are applied to the driver's temperature-dependent default
+    # curve, which moves between readbacks (observed -45/+90 MHz). Require the
+    # same point topology; the live configured curve is verified on apply.
     current = {p.index: p for p in session.driver.curve()}
     for row in profile["points"]:
         point = current.get(row["index"])
-        if point is None or abs(point.default_mhz - row["default_mhz"]) > .5 or abs(point.voltage_mv - row["voltage_mv"]) > .1:
+        if point is None or abs(point.voltage_mv - row["voltage_mv"]) > .1:
             raise ScanError("The driver V/F table differs from the one the profile was built on")
     spec = TrialSpec(
         phase="profile-validate", kind="profile", workloads=validation_plan(profile, seconds, soak_minutes),
@@ -277,10 +307,18 @@ def validate_profile(session, profile, seconds=180, soak_minutes=20):
     )
     record = session.trial(spec)
     entry = {"at": utc_now(), "trial": record["id"], "outcome": record["outcome"], "fault": record["fault"],
-             "mode": mode, "seconds": seconds, "soak_minutes": soak_minutes, "plan": list(spec.workloads)}
+             "mode": mode, "seconds": seconds, "soak_minutes": soak_minutes, "plan": list(spec.workloads),
+             "curve_top_reached": curve_top_reached(profile, record)}
     profile["validation"].append(entry)
     full_length = seconds >= DAILY_MIN_SECONDS and soak_minutes >= DAILY_MIN_SOAK_MINUTES
-    if record["outcome"] == "passed" and full_length:
+    if record["outcome"] == "passed" and full_length and not entry["curve_top_reached"]:
+        entry["note"] = ("the light load never reached the top of the curve, so the load drops did not test it: "
+                         "not a daily-candidate")
+        if profile["tier"] == "daily-candidate":
+            profile["tier"] = "extended"
+            profile.setdefault("revoked", []).append({"at": utc_now(), "trial": record["id"], "outcome": "passed",
+                                                      "fault": entry["note"], "from": "daily-candidate"})
+    elif record["outcome"] == "passed" and full_length:
         profile["tier"] = "daily-candidate"
     elif record["outcome"] == "passed":
         entry["note"] = (f"shortened plan: daily-candidate needs >= {DAILY_MIN_SECONDS} s per workload and a "

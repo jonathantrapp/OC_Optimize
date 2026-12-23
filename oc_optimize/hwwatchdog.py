@@ -21,13 +21,13 @@ latch persists until ``hardware-recover`` verifies stock.
 """
 
 import os
-import signal
 import sqlite3
 import time
 from contextlib import closing
 from multiprocessing import get_context
 
 from .arbiter import GpuArbiter, LockTimeout
+from .memtest import kill_tree
 from .nvoc import COMMAND_TIMEOUT_S, Nvoc, curve_deltas, utc_now
 from .safety import ControlFailure, Envelope, telemetry_fault
 
@@ -37,12 +37,8 @@ ROLLBACK_LOCK_WAIT_S = 2 * COMMAND_TIMEOUT_S + 5
 
 
 def _terminate(pid):
-    if not pid:
-        return
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except (OSError, ProcessLookupError):
-        pass
+    # The whole tree: memtest_vulkan's worker outlives its parent.
+    kill_tree(pid)
 
 
 def _journal(db_path, trial_id, detail):
@@ -70,9 +66,10 @@ def rollback_and_verify(driver):
         offsets = driver.offsets()
         deltas = curve_deltas(driver.curve())
         lock = driver.lock_mv()
-        verified = offsets == {"core": 0, "memory": 0} and not deltas and lock is None
+        memory = {k: v for k, v in driver.memory_deltas().items() if v} if hasattr(driver, "memory_deltas") else {}
+        verified = offsets == {"core": 0, "memory": 0} and not deltas and lock is None and not memory
         if not verified:
-            problems.append(f"readback offsets={offsets} deltas={deltas} lock={lock}")
+            problems.append(f"readback offsets={offsets} deltas={deltas} memory_table={memory} lock={lock}")
     except Exception as exc:  # noqa: BLE001
         verified = False
         problems.append(f"readback failed: {exc}")
@@ -129,6 +126,18 @@ class WatchdogCore:
             # Latch first: from here on every experimental write is refused.
             arbiter.latch(f"{kind}: {reason}", armed.get("trial"), source="watchdog")
         _terminate(armed.get("pid"))
+        if getattr(self.driver, "supervised", True) is False:
+            # Stock diagnostics can terminate load and latch, but neither
+            # controller nor watchdog is authorized to issue a native write.
+            from .hardware import verify_stock
+            try:
+                verify_stock(self.driver, envelope=self.envelope)
+                verified, detail = True, "read-only stock verification"
+            except Exception as exc:
+                verified, detail = False, str(exc)
+            self.armed = None
+            return {"kind": kind if verified else "control", "reason": reason, "verified": verified,
+                    "detail": detail, "trial": armed.get("trial")}
         notes = []
         if arbiter is None:
             verified, detail = rollback_and_verify(self.driver)
@@ -158,7 +167,7 @@ def _driver(spec):
         from .selftest import SelfTestDriver
 
         return SelfTestDriver(spec["gpu"], lock_dir=spec["lock_dir"], start_offset=30)
-    driver = Nvoc(spec["binary"], spec["gpu"], supervised=True, authorization=spec["authorization"],
+    driver = Nvoc(spec["binary"], spec["gpu"], supervised=spec["supervised"], authorization=spec["authorization"],
                   prefix=spec["prefix"])
     driver.arbiter = GpuArbiter(spec["gpu"], spec["lock_dir"])
     return driver
@@ -174,6 +183,7 @@ def _report(pipe, db_path, result):
 
 def _serve(pipe, spec, db_path, envelope, factory_limit_w, interval_s, heartbeat_timeout_s, require_hotspot):
     driver = _driver(spec)
+    driver.arbiter.database = os.path.abspath(db_path)
     core = WatchdogCore(driver, Envelope(**envelope), factory_limit_w, heartbeat_timeout_s, require_hotspot)
     tripped = None
     pipe.send(("ready", os.getpid()))
@@ -218,6 +228,7 @@ class HardwareWatchdog:
         context = get_context("spawn")
         self.pipe, child = context.Pipe()
         spec = {"binary": str(driver.binary), "gpu": driver.gpu, "authorization": driver.authorization,
+                "supervised": getattr(driver, "supervised", True),
                 "prefix": driver.prefix, "lock_dir": str(driver.arbiter.folder),
                 "selftest": getattr(driver, "selftest", False)}
         # Not a daemon: it must outlive a controller that is killed.

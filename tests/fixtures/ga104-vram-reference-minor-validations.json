@@ -1,0 +1,117 @@
+{
+ "source": "alpha.7 gate stock VRAM reference, RTX 3070 FE, 2026-12-06 (stressor log lines and verdict)",
+ "verdict": {
+  "classification": "none",
+  "confidence_pct": 100,
+  "coverage": 1.0,
+  "device": "NVIDIA GeForce RTX 3070",
+  "duration_s": 20.0,
+  "precisions": [
+   {
+    "compute_s": 0.5280495,
+    "detectors": {
+     "bit_hist": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+     ],
+     "elements_checked": 671612928,
+     "fault_events": 0,
+     "first_error": null,
+     "mismatches": 0,
+     "nonfinite": 0,
+     "ops_checked": 8,
+     "total_errors": 0
+    },
+    "elapsed_s": 24.1354622,
+    "elements_produced": 337915651,
+    "first_error": null,
+    "first_error_at_s": null,
+    "iterations": 1650,
+    "max_abs_error": 0.0,
+    "max_rel_error": 0.0,
+    "precision": "FP32",
+    "supported": true,
+    "tflops": 0.03082678839767863,
+    "total_flops": 16278070200,
+    "validation_failures": 0,
+    "validations": 0
+   }
+  ],
+  "result": "pass",
+  "self_test": {
+   "checks": [
+    {
+     "detail": "total_errors=0, done=1024 (expected 1024)",
+     "name": "pattern_clean",
+     "passed": true
+    },
+    {
+     "detail": "total_errors=1, idx=44474..44474 (want 44474..44474), xor=0x00400000 (want 0x00400000), bit_hist[22]=1",
+     "name": "injection_capture",
+     "passed": true
+    }
+   ],
+   "passed": true
+  },
+  "stressor": "cli-stressor-cuda-rs",
+  "verify_config": {
+   "continue_on_error": false,
+   "enabled": true,
+   "gemm_every": 4,
+   "gemm_full_check_max_size": 1024,
+   "gemm_samples": 512,
+   "int8_validate_size": 512,
+   "intalu_samples": 1024,
+   "memcpy_every": 1,
+   "memset_every": 8,
+   "resident_interval_s": 1.0,
+   "self_test": true
+  }
+ },
+ "log": [
+  "[VKGFX-H] heavy renderer up: 640x360 | msaa=1x | iters=16 | shells=2 | target=offscreen | torus 180x90",
+  "[VKGFX-H]    3.0s | 1821.9 fps (0.55 ms/frame) | msaa=1x | iters=16 | shells=2",
+  "[FP16] validate | abs=4.803e-2 | rel=3.240e1 | OK",
+  "[VKGFX-H]    6.0s |  674.2 fps (1.48 ms/frame) | msaa=1x | iters=16 | shells=2",
+  "[TF32] validate | abs=3.079e-2 | rel=2.791e3 | OK",
+  "[VKGFX-H]    9.0s |  689.2 fps (1.45 ms/frame) | msaa=1x | iters=16 | shells=2",
+  "[TF32] validate | abs=3.098e-2 | rel=1.033e2 | OK",
+  "[VKGFX-H]   12.0s |  830.5 fps (1.20 ms/frame) | msaa=1x | iters=16 | shells=2",
+  "[VKGFX-H]   15.0s |  613.2 fps (1.63 ms/frame) | msaa=1x | iters=16 | shells=2",
+  "[FP16] validate | abs=4.755e-2 | rel=3.273e1 | OK",
+  "[VKGFX-H]   18.0s |  741.1 fps (1.35 ms/frame) | msaa=1x | iters=16 | shells=2",
+  "[FP16] validate | abs=4.610e-2 | rel=2.565e1 | OK",
+  "[VKGFX-H]   21.0s |  926.4 fps (1.08 ms/frame) | msaa=1x | iters=16 | shells=2",
+  "[BF16] validate | abs=3.920e-1 | rel=2.762e2 | OK"
+ ]
+}

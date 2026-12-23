@@ -15,9 +15,9 @@ from contextlib import closing
 from argparse import Namespace
 from unittest.mock import patch
 
-from emulator_support import GPU, NVOC, PREFIX, STRESSOR, Emulator, FakeEvents
+from emulator_support import GPU, MEMTEST, NVOC, PREFIX, STRESSOR, Emulator, FakeEvents, gpu
 
-from oc_optimize import campaigns, hwreport
+from oc_optimize import campaigns, hwreport, profiles
 from oc_optimize.hardware import HardwareSession, TrialSpec, journal, recover
 from oc_optimize.hwwatchdog import HardwareWatchdog
 from oc_optimize.model import ScanError
@@ -68,18 +68,39 @@ class TrialFaultTests(EmulatorCase):
         self.assertTrue(all(s["voltage_mv"] and s["clock_mhz"] for s in record["samples"]))
         self.assert_stock()
 
-    def test_coupled_core_and_point_offsets_are_read_back_and_rolled_back(self):
-        self.emu.update(coupled_core_curve=True)
+    def test_coupled_core_offset_is_read_back_and_rolled_back(self):
         session = self.session(references=())
-        point = session.baseline.curve[0]["index"]
-        record = session.trial(TrialSpec("trial", "combined", ("idle@3",), 3, core_mhz=-30, points={point: 15}))
+        record = session.trial(TrialSpec("trial", "core", ("idle@3",), 3, core_mhz=-30))
         self.assertEqual(record["outcome"], "passed")
         self.assertEqual(record["readback"]["offsets"], {"core": -30, "memory": 0})
         self.assertEqual(record["readback"]["curve_core_mhz"], -30)
-        self.assertEqual(record["readback"]["points"], {
-            str(row["index"]): -15 if row["index"] == point else -30 for row in session.baseline.curve
-        })
+        self.assertEqual(set(record["readback"]["points"].values()), {-30})
         self.assertIn("rollback_verified_at", record)
+        self.assert_stock()
+        point = session.baseline.curve[0]["index"]
+        with self.assertRaisesRegex(ValueError, "one delta table"):
+            TrialSpec("trial", "combined", ("idle@3",), 3, core_mhz=-30, points={point: 15})
+
+    def test_driver_reset_during_an_idle_hold_stops_it_at_once(self):
+        # 2026-12-07: a game TDR during a 30-minute benchmark hold left the
+        # candidate applied; the reset must end the hold within one check.
+        session = self.session(references=())
+        sleeps = []
+
+        def sleep(_seconds):
+            sleeps.append(_seconds)
+            if len(sleeps) == 1:
+                with gpu.State(self.emu.state) as data:
+                    data["events"] += 1
+
+        session.sleep = sleep
+        with patch("oc_optimize.hardware.DRIVER_EVENT_INTERVAL_S", 0):
+            started = time.monotonic()
+            record = session.trial(TrialSpec("trial", "core", ("idle@30",), 30, core_mhz=-30))
+        self.assertEqual(record["outcome"], "driver_reset")
+        self.assertIn("display-driver reset", record["fault"])
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertLessEqual(len([s for s in record["samples"] if s.get("workload") == "idle"]), 3)
         self.assert_stock()
 
     def test_unstable_candidate_is_rejected_then_clean_baseline_is_verified(self):
@@ -293,9 +314,12 @@ class CampaignTests(EmulatorCase):
         self.assert_stock()
 
         campaigns.vram_scan(self.emu.args(
-            memory_max_mhz=1200, memory_min_mhz=0, memory_step_mhz=50, screen_seconds=20, soak_minutes=5,
+            memory_max_mhz=1200, memory_min_mhz=0, memory_step_mhz=50, screen_seconds=40, soak_minutes=5,
             regression_pct=1.5, margin_mhz=50, max_trials=40, resume=None, out=self.emu.path / "vram.json",
-            _no_watchdog=True))
+            # .03: a 40 s screen must span several 0.5 s telemetry samples. At .01 (0.4 s) a screen
+            # yields ~4 samples, so the one trailing P8 sample memtest_vulkan leaves while it writes its
+            # verdict drops P0 coverage to 75 %, under the 80 % the backend requires.
+            memtest_vulkan=MEMTEST, _memtest_prefix=PREFIX, _time_scale=.03, _no_watchdog=True))
         vram = json.loads((self.emu.path / "vram.json").read_text())
         # Synthetic truth: errors above 900, error-correction slowdown above 750.
         self.assertLessEqual(vram["screened_stable_mhz"], 900)
@@ -308,7 +332,9 @@ class CampaignTests(EmulatorCase):
         self.assertTrue(profile.with_suffix(".nvoc.csv").is_file())
         os.environ["FAKE_TIME_SCALE"] = ".01"
         # daily-candidate needs the full-length plan (>= 60 s per workload, >= 10 min soak).
-        campaigns.validate(self.emu.args(profile=profile, seconds=60, soak_minutes=10, _no_watchdog=True))
+        # Two load-drop cycles: test_hardware checks the full count, and each launches real processes here.
+        with patch.object(profiles, "LOAD_DROP_CYCLES", 2):
+            campaigns.validate(self.emu.args(profile=profile, seconds=60, soak_minutes=10, _no_watchdog=True))
         validated = json.loads(profile.read_text())
         self.assertEqual(validated["tier"], "daily-candidate")
         self.assertEqual(validated["validation"][-1]["outcome"], "passed")
@@ -343,6 +369,34 @@ class CampaignTests(EmulatorCase):
         result = json.loads(path.read_text())
         self.assertEqual(result["tier"], "extended", result["validation"])
         self.assertIn(result["validation"][-1]["outcome"], ("unstable", "driver_reset"), result["validation"])
+        self.assert_stock()
+
+    def curve_top_profile(self, name):
+        """A flat 900 mV curve at +90 MHz, written as an ``extended`` profile."""
+        curve = Nvoc(NVOC, GPU, prefix=PREFIX).curve()
+        rows = build_curve(curve, [{"index": p.index, "voltage_mv": p.voltage_mv, "default_mhz": p.default_mhz,
+                                    "offset_mhz": 90, "source": "test"} for p in curve], 900.0, 0)
+        path = self.emu.path / f"{name}.json"
+        path.write_text(json.dumps({
+            "name": name, "tier": "extended", "uuid": GPU, "campaign": "test", "mode": "EMULATED",
+            "cap_mv": 900.0, "cap_mhz": max(row["target_mhz"] for row in rows), "margin_mhz": 0,
+            "memory_offset_mhz": 0, "points": rows, "applicable_at_startup": False, "validation": []}))
+        return path
+
+    def test_curve_unstable_only_at_its_top_fails_when_the_load_drops(self):
+        # Observed on a real card (2026-12-07): heavy load is power limited to a low voltage and passes; the
+        # hang comes when the load drops and the clock jumps to the top of the curve.
+        campaigns.integration_test(self.emu.args(out=self.emu.path / "gate.json"))
+        path = self.curve_top_profile("weak-top")
+        self.emu.update(headroom=[[700, 200], [850, 200], [900, 60], [1100, 60]], heavy_load_mv=800.0,
+                        faults={"reset_on_unstable": True})
+        campaigns.validate(self.emu.args(profile=path, seconds=10, soak_minutes=1, _no_watchdog=True))
+        entry = json.loads(path.read_text())["validation"][-1]
+        self.assertEqual(entry["outcome"], "driver_reset", entry)
+        with connect(self.emu.db, readonly=True) as db:
+            row = db.execute("SELECT record FROM hardware_trial WHERE id=?", (entry["trial"],)).fetchone()
+        samples = json.loads(row["record"])["samples"]
+        self.assertEqual(samples[-1]["workload"], "light")
         self.assert_stock()
 
     def test_supervised_single_trial_runs_with_the_watchdog_process(self):

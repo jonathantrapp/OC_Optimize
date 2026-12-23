@@ -217,6 +217,7 @@ class ArbitrationTests(unittest.TestCase):
                 f"with GpuArbiter({GPU!r}).{kind}():\n print('held', flush=True)\n time.sleep({seconds})\n")
         process = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True, cwd=ROOT,
                                    env={**os.environ, "PYTHONPATH": str(ROOT)})
+        self.addCleanup(process.stdout.close)  # cleanups run last-in first-out: wait, then close
         self.addCleanup(process.wait, 30)
         self.assertEqual(process.stdout.readline().strip(), "held")
         return process
@@ -500,6 +501,20 @@ class ProfileValidationTests(unittest.TestCase):
         profile, _ = profiles.validate_profile(self.session(points, "passed"), profile, 10, 1)
         self.assertEqual(profile["tier"], "extended")
 
+    def test_full_pass_that_never_reached_the_curve_top_is_not_a_daily_candidate(self):
+        points = curve(6, 750, 50)
+        cap = profile_for(points)["cap_mhz"]
+        # Measured: a light render alone fell to P3 at 780 MHz; loaded clocks sit just under the target.
+        for clock, tier in ((780.0, "extended"), (cap - 5, "daily-candidate")):
+            with self.subTest(clock=clock):
+                session = self.session(points, "passed")
+                samples = [{"workload": "light", "clock_mhz": clock}, {"workload": "mixed", "clock_mhz": cap}]
+                session.trial = lambda spec, samples=samples: {"id": "t3", "outcome": "passed", "fault": None,
+                                                               "samples": samples}
+                profile, _ = profiles.validate_profile(session, profile_for(points, tier="extended"), 180, 20)
+                self.assertEqual(profile["tier"], tier, profile["validation"][-1])
+                self.assertEqual(profile["validation"][-1]["curve_top_reached"], tier == "daily-candidate")
+
     def test_profile_schema_and_consistency_are_validated(self):
         points = curve(6, 750, 50)
         profiles.check_profile(profile_for(points))
@@ -742,12 +757,16 @@ class PackagingTests(unittest.TestCase):
         for required in ("docs/windows-validation.md", "docs/architecture.md", "scripts/install.ps1", "README.md"):
             self.assertIn(required, listing)
             self.assertTrue((ROOT / required).is_file(), required)
+        build = (ROOT / "packaging" / "build-windows.ps1").read_text()
+        self.assertIn("packaging/bundle-files.txt", build)
+        self.assertIn("packaging/licenses", build)
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
-        self.assertIn("packaging/bundle-files.txt", workflow)
+        self.assertIn("packaging/build-windows.ps1", workflow)
         self.assertIn("self-test", workflow)
+        self.assertIn("OC_OPTIMIZE_FROZEN_HOST", workflow)
 
-    def test_version_is_alpha_4(self):
-        self.assertEqual(oc_optimize.__version__, "0.1.0-alpha.4")
+    def test_version_is_current(self):
+        self.assertEqual(oc_optimize.__version__, "0.2.0-alpha.2")
 
 
 if __name__ == "__main__":

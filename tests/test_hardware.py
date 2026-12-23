@@ -34,6 +34,7 @@ from oc_optimize.nvoc import (
     telemetry,
     voltage_lock_mv,
 )
+from oc_optimize.budget import validation_seconds
 from oc_optimize.profiles import build_curve, validation_plan
 from oc_optimize.safety import (
     CandidateFailure,
@@ -136,13 +137,51 @@ class TelemetryValidationTests(unittest.TestCase):
         self.assertEqual(classify(KeyboardInterrupt()), "interrupted")
 
 
+class FakeProcess:
+    """Popen stand-in fed by a CompletedProcess or TimeoutExpired."""
+
+    def __init__(self, result):
+        self.result, self.returncode, self.killed = result, None, False
+
+    def communicate(self, timeout=None):
+        result = self.result
+        if isinstance(result, TimeoutExpired):
+            if not self.killed:
+                raise TimeoutExpired(result.cmd, result.timeout)
+            self.returncode = 1
+            decode = lambda b: b.decode() if isinstance(b, bytes) else (b or "")  # noqa: E731
+            return decode(result.output), decode(result.stderr)
+        self.returncode = result.returncode
+        return result.stdout, result.stderr
+
+    def kill(self):
+        self.killed = True
+
+
+def patch_nvoc_run(case):
+    """Nvoc._run uses Popen; tests script it through a ``run``-shaped mock whose
+    call_args, side_effect and return_value behave like subprocess.run's."""
+    from unittest.mock import MagicMock
+
+    run = MagicMock()
+
+    def popen(*args, **kwargs):
+        try:
+            return FakeProcess(run(*args, **kwargs))
+        except TimeoutExpired as exc:
+            return FakeProcess(exc)
+
+    patcher = patch("oc_optimize.nvoc.subprocess.Popen", side_effect=popen)
+    patcher.start()
+    case.addCleanup(patcher.stop)
+    return run
+
+
 class NvocAdapterTests(unittest.TestCase):
     def nvoc(self, folder, responses, **kwargs):
         path = Path(folder) / "nvoc-cli.exe"
         path.touch()
-        run = patch("oc_optimize.nvoc.subprocess.run")
-        mock = run.start()
-        self.addCleanup(run.stop)
+        mock = patch_nvoc_run(self)
         mock.side_effect = [CompletedProcess([], 0, INTERFACE, ""),
                             *[CompletedProcess([], 0, r, "") for r in responses]]
         return Nvoc(path, GPU, **kwargs), mock
@@ -171,7 +210,8 @@ class NvocAdapterTests(unittest.TestCase):
                 self.assertIn("stderr: stderr explanation", str(caught.exception))
 
     def test_previous_interface_is_rejected(self):
-        with tempfile.TemporaryDirectory() as folder, patch("oc_optimize.nvoc.subprocess.run") as run:
+        with tempfile.TemporaryDirectory() as folder:
+            run = patch_nvoc_run(self)
             path = Path(folder) / "nvoc-cli.exe"
             path.touch()
             run.return_value = CompletedProcess([], 0, "oc-optimize-nvoc/2 " + INTERFACE.split()[1], "")
@@ -236,7 +276,8 @@ class NvocAdapterTests(unittest.TestCase):
     def test_nvoc_timeout_is_a_control_failure(self):
         import subprocess
 
-        with tempfile.TemporaryDirectory() as folder, patch("oc_optimize.nvoc.subprocess.run") as run:
+        with tempfile.TemporaryDirectory() as folder:
+            run = patch_nvoc_run(self)
             path = Path(folder) / "nvoc-cli.exe"
             path.touch()
             run.side_effect = [CompletedProcess([], 0, INTERFACE, ""), subprocess.TimeoutExpired("x", 8)]
@@ -333,7 +374,12 @@ class TargetAndWorkloadTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_entry("idle@1", 30)
         plan = validation_plan({"memory_offset_mhz": 100}, 120, 20)
-        self.assertEqual(plan.count("idle@5"), 6)
+        self.assertGreaterEqual(plan.count("light@20"), 20)
+        for i, entry in enumerate(plan):  # every light segment follows a sudden drop from heavy load
+            if entry.startswith("light"):
+                self.assertTrue(plan[i - 1].startswith("mixed"), plan[i - 1:i + 1])
+        self.assertIn("idle@5", plan)
+        self.assertEqual(validation_seconds(120, 20, memory=True), sum(parse_entry(e, 120)[1] for e in plan))
         self.assertIn("vram@120", plan)
         self.assertEqual(plan[-1], "mixed@1200")
 
@@ -347,6 +393,20 @@ class OperatingPointTests(unittest.TestCase):
                                            {"voltage_mv": 900.0, "frequency_mhz": 1800.0})
         self.assertIsNone(problem)
         self.assertEqual(summary["in_target_fraction"], 1)
+
+    def test_first_sample_after_a_load_change_is_paired_with_the_previous_voltage(self):
+        # Measured 2026-12-23: right after a load ended, the next one's first sample read an averaged
+        # 1589 MHz with the idle voltage, 668.75 mV.
+        curve = {"curve": [(650.0, 1170.0), (900.0, 1920.0), (1050.0, 2115.0)]}
+        samples = [sample(voltage_mv=668.75, clock_mhz=1589.0), *self.samples(voltage_mv=1050.0, clock_mhz=2100.0)]
+        before = sample(voltage_mv=1050.0, clock_mhz=2080.0)
+        self.assertIsNone(operating_point(samples, curve, previous=before)[1])
+        self.assertIs(operating_point(samples, curve)[1][0], ControlFailure)
+        # Above the curve at the higher voltage too, or a second sample still over it: a failure.
+        samples[0]["clock_mhz"] = 2160.0
+        self.assertIs(operating_point(samples, curve, previous=before)[1][0], ControlFailure)
+        samples[:1] = [sample(voltage_mv=668.75, clock_mhz=1589.0), sample(voltage_mv=668.75, clock_mhz=1580.0)]
+        self.assertIs(operating_point(samples, curve, previous=before)[1][0], ControlFailure)
 
     def test_unreached_bin_is_inconclusive_not_a_pass(self):
         _, problem = operating_point(self.samples(voltage_mv=875.0, clock_mhz=1750.0),
@@ -362,9 +422,12 @@ class OperatingPointTests(unittest.TestCase):
         self.assertIs(problem[0], ControlFailure)
 
     def test_clock_stretching_is_instability_unless_limited(self):
+        # A 1.7% effective-clock deficit is normal on Ampere (alpha.7); 5% is stretching.
         _, problem = operating_point(self.samples(clock_mhz=1770.0), {"voltage_mv": 900.0, "frequency_mhz": 1800.0})
+        self.assertIsNone(problem)
+        _, problem = operating_point(self.samples(clock_mhz=1710.0), {"voltage_mv": 900.0, "frequency_mhz": 1800.0})
         self.assertIs(problem[0], CandidateFailure)
-        _, problem = operating_point(self.samples(clock_mhz=1770.0, performance_decrease="POWER"),
+        _, problem = operating_point(self.samples(clock_mhz=1710.0, performance_decrease="POWER"),
                                      {"voltage_mv": 900.0, "frequency_mhz": 1800.0})
         self.assertIs(problem[0], Inconclusive)
 

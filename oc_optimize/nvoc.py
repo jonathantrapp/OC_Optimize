@@ -17,6 +17,7 @@ from pathlib import Path
 
 from .arbiter import GpuArbiter
 from .model import ScanError, finite_number
+from .privilege import explain_nvoc_failure
 from .safety import ControlFailure, Envelope, telemetry_fault
 
 UPSTREAM = "4c05f97576511f59c519953c9205bf9959ffb96b"
@@ -34,6 +35,10 @@ NATIVE_POINT_MHZ = (-600, 250)
 NATIVE_MAX_LOCK_MV = 1100
 CORE_STEP_MHZ = 15
 COMMAND_TIMEOUT_S = 8
+# Process-creation flags for NVOC calls. 0 (inherit the caller's console) for
+# the CLI and the job host; the windowed GUI sets CREATE_NO_WINDOW so its
+# 2 Hz read-only telemetry calls do not flash a console window each time.
+SUBPROCESS_FLAGS = 0
 
 
 def utc_now():
@@ -114,7 +119,7 @@ def _output_detail(stdout, stderr):
     def excerpt(stream):
         if isinstance(stream, bytes):
             stream = stream.decode("utf-8", errors="replace")
-        return (stream or "").strip()[-1500:] or "(empty)"
+        return (stream or "").rstrip() or "(empty)"
 
     return f"stdout: {excerpt(stdout)}\nstderr: {excerpt(stderr)}"
 
@@ -212,19 +217,38 @@ class Nvoc:
             raise ScanError("The NVOC executable lacks the pinned OC Optimize v3 interface patch")
 
     def _run(self, *args):
+        command = [*self.prefix, str(self.binary), *args]
+        display = subprocess.list2cmdline(command)
         try:
-            result = subprocess.run(
-                [*self.prefix, str(self.binary), *args], capture_output=True, encoding="utf-8", errors="replace",
-                timeout=COMMAND_TIMEOUT_S, check=False, env=self.env,
+            process = subprocess.Popen(
+                command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
+                env=self.env, creationflags=SUBPROCESS_FLAGS,
             )
-        except subprocess.TimeoutExpired as exc:
-            detail = _output_detail(exc.stdout, exc.stderr)
-            raise ControlFailure(f"NVOC watchdog timeout for {args[-1]}\n{detail}") from exc
         except OSError as exc:
-            raise ControlFailure(f"NVOC could not be started: {exc}") from exc
+            raise ControlFailure(f"NVOC could not be started: {display}\n{exc}") from exc
+        # A stop request arrives as KeyboardInterrupt. subprocess.run would
+        # answer it by terminating NVOC, possibly in the middle of a driver
+        # write (and, under the emulator, while it holds the state lock). Let
+        # the command finish - still bounded by the watchdog timeout - and
+        # deliver the stop afterwards.
+        stop = None
+        deadline = time.monotonic() + COMMAND_TIMEOUT_S
+        while True:
+            try:
+                stdout, stderr = process.communicate(timeout=max(0.0, deadline - time.monotonic()))
+                break
+            except KeyboardInterrupt as exc:
+                stop = exc
+            except subprocess.TimeoutExpired:
+                process.kill()
+                stdout, stderr = process.communicate()
+                raise ControlFailure(f"NVOC watchdog timeout: {display}\n{_output_detail(stdout, stderr)}") from None
+        if stop is not None:
+            raise stop
+        result = subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
         if result.returncode:
             detail = _output_detail(result.stdout, result.stderr)
-            raise ControlFailure(f"NVOC command failed ({result.returncode})\n{detail}")
+            raise ControlFailure(f"NVOC command failed ({result.returncode}): {display}\n{detail}")
         return result
 
     def _invoke(self, command, *args):
@@ -273,6 +297,21 @@ class Nvoc:
 
     def curve(self):
         return parse_curve(self.read("get-public-vftable", "--domain", "gpc"))
+
+    def memory_deltas(self):
+        """Programmed deltas of the memory-domain V/F table (index -> MHz).
+        OC Optimize never writes this table; MSI Afterburner programs its
+        memory offset here (measured: +100 -> points 130 and 131 +100 MHz)."""
+        output = self.read("get-public-vftable", "--domain", "memory")
+        result = {}
+        for row in output.get("points", []):
+            index, delta = row.get("index"), row.get("delta_khz")
+            if type(index) is not int or type(delta) is not int:
+                raise ControlFailure(f"Malformed memory V/F point {row}")
+            result[index] = delta / 1000
+        if not result:
+            raise ControlFailure("NVOC returned no memory-domain V/F points")
+        return result
 
     def offsets(self):
         result = {}

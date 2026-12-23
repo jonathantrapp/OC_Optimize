@@ -11,6 +11,13 @@ from statistics import mean
 
 from .search import Bracket
 
+# Sudden load drops in whole-curve validation. On 2026-12-07 a curve whose
+# points had passed at locked voltages hung the driver whenever load fell and the clock jumped to
+# the top of the curve, after 1-11 minutes of play; six short mixed/idle gaps
+# never exercised that. Heavy load, straight to a light one, then idle.
+LOAD_DROP_CYCLE = (("mixed", 10), ("light", 20), ("idle", 5))
+LOAD_DROP_CYCLES = 20
+
 TRIAL_OVERHEAD_S = 75
 CLEAN_BASELINE_S = 20 + TRIAL_OVERHEAD_S
 
@@ -49,11 +56,17 @@ def estimate(*, voltage_points=8, offset_min_mhz=-150, offset_max_mhz=150, step_
         phases["vram_screening"] = memory_probes * (memory_screen_seconds + TRIAL_OVERHEAD_S)
         phases["vram_heat_soak"] = soak_minutes * 60 + 120 + TRIAL_OVERHEAD_S
         phases["clean_baselines_after_failures"] += memory_probes * failure_rate * CLEAN_BASELINE_S
-    phases["profile_validation"] = 3 * 180 + 6 * 15 + 180 + soak_minutes * 60 + TRIAL_OVERHEAD_S
+    phases["profile_validation"] = validation_seconds(180, soak_minutes, memory=True) + TRIAL_OVERHEAD_S
     total = sum(phases.values())
     return {"probes": probes, "phases_minutes": {k: round(v / 60, 1) for k, v in phases.items()},
             "total_hours": round(total / 3600, 2),
             "assumptions": {"trial_overhead_s": TRIAL_OVERHEAD_S, "candidate_failure_rate": failure_rate}}
+
+
+def validation_seconds(seconds, soak_minutes, memory=False):
+    """Workload time of ``profiles.validation_plan`` (without process start-up)."""
+    drops = LOAD_DROP_CYCLES * sum(length for _, length in LOAD_DROP_CYCLE)
+    return (4 if memory else 3) * seconds + drops + soak_minutes * 60
 
 
 def fits(budget_minutes, spent_s, next_trial_s):

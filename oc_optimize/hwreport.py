@@ -47,6 +47,11 @@ def trial_summary(record, state=None):
         "median_clock_mhz": _median([s["clock_mhz"] for s in loaded if isinstance(s.get("clock_mhz"), int | float)]),
         "sample_count": len(samples),
         "fault": record.get("rollback_fault") or record.get("fault"),
+        "original_fault": record.get("fault"), "pre_rollback_outcome": record.get("pre_rollback_outcome"),
+        "rollback_fault": record.get("rollback_fault"), "rollback_warnings": record.get("rollback_warnings"),
+        "attempted": record.get("attempted"), "readback": record.get("readback"),
+        "native_failure": record.get("native_failure"),
+        "rollback_verified_at": record.get("rollback_verified_at"), "recovered_at": record.get("recovered_at"),
         "rollback_verified": bool(record.get("rollback_verified_at")),
         "baseline_after": record.get("baseline_after"),
     }
@@ -276,7 +281,7 @@ def markdown(data, profiles):
               f"{p['margin_mhz']} | {p['memory_offset_mhz']} | "
               f"{'; '.join(v['outcome'] for v in p.get('validation') or []) or 'none'} |" for p in profiles]
     lines += ["", "Tiers: screening = short single-workload pass; extended = locked-bin multi-workload "
-              "confirmation; daily-candidate = whole curve passed CUDA, Vulkan, mixed, transitions, VRAM and "
+              "confirmation; daily-candidate = whole curve passed CUDA, Vulkan, mixed, load drops, VRAM and "
               "a heat soak. A daily candidate still needs your own game/benchmark validation.", ""]
     return "\n".join(lines)
 

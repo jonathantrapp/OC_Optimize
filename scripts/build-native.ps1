@@ -5,7 +5,8 @@ self-contained bundle (no CUDA toolkit needed on the target machine).
 
 .DESCRIPTION
 1. Installs the pinned Rust toolchain through rustup when it is missing
-   (rustup itself is downloaded from static.rust-lang.org if absent).
+   (rustup-init 1.29.3 is downloaded from static.rust-lang.org if absent and
+   checked against a pinned SHA-256).
 2. Clones NVOC v0.3.1-alpha.1, verifies the exact commit and nvapi-rs gitlink.
 3. Verifies and applies patches/nvoc-guarded-interface.patch.
 4. Runs the guard unit tests, then builds nvoc-cli and cli-stressor-cuda-rs
@@ -47,8 +48,13 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw 'Git for Windo
 
 # Rust: install rustup on demand, then the pinned toolchain.
 if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+    # Versioned rustup-init with a pinned SHA-256 (published beside it as rustup-init.exe.sha256).
     $init = Join-Path $env:TEMP 'rustup-init.exe'
-    Invoke-WebRequest -UseBasicParsing 'https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe' -OutFile $init
+    Invoke-WebRequest -UseBasicParsing 'https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-pc-windows-msvc/rustup-init.exe' -OutFile $init
+    if ((Get-FileHash $init -Algorithm SHA256).Hash.ToLowerInvariant() -ne '38027d51d69a5d05493627a0634dbea52d6cd793c8f072d2373d3f4163eec7db') {
+        Remove-Item -Force $init
+        throw 'rustup-init.exe hash mismatch'
+    }
     Invoke-Checked $init @('-y', '--profile', 'minimal', '--default-toolchain', 'none')
     $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 }

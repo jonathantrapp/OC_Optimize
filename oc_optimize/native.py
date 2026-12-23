@@ -98,6 +98,23 @@ def resolve_tools(nvoc=None, stressor=None):
     return Path(nvoc or found_nvoc), Path(stressor or found_stressor) if (stressor or found_stressor) else None
 
 
+def doctor_summary():
+    """The doctor's verdict without paths or problem text (for exports)."""
+    folder, nvoc, _stressor = find_native()
+    if not folder:
+        return {"found": False, "manifest_ok": False, "interface_ok": False}
+    check = verify_manifest(folder)
+    try:
+        from .nvoc import SUBPROCESS_FLAGS
+
+        marker = subprocess.run([str(nvoc), "--oc-optimize-interface"], capture_output=True, text=True,
+                                timeout=10, check=False, creationflags=SUBPROCESS_FLAGS).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        marker = ""
+    return {"found": True, "manifest_ok": check["ok"], "problem_count": len(check["problems"]),
+            "interface_ok": marker == INTERFACE}
+
+
 def doctor(args):
     folder, nvoc, stressor = find_native()
     report = {
@@ -112,8 +129,10 @@ def doctor(args):
         report["native"]["manifest_ok"] = check["ok"]
         report["native"]["problems"] = check["problems"]
         try:
+            from .nvoc import SUBPROCESS_FLAGS
+
             marker = subprocess.run([str(nvoc), "--oc-optimize-interface"], capture_output=True, text=True,
-                                    timeout=10, check=False).stdout.strip()
+                                    timeout=10, check=False, creationflags=SUBPROCESS_FLAGS).stdout.strip()
         except (OSError, subprocess.TimeoutExpired) as exc:
             marker = f"unavailable: {exc}"
         report["native"]["interface"] = marker

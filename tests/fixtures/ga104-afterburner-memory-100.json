@@ -1,0 +1,40 @@
+{
+ "source": "RTX 3070 FE, 617.42, MSI Afterburner memory +100 applied, 2026-12-06",
+ "points": [
+  {
+   "domain": "memory",
+   "index": 127,
+   "frequency_khz": 405000,
+   "default_frequency_khz": 405000,
+   "delta_khz": 0
+  },
+  {
+   "domain": "memory",
+   "index": 128,
+   "frequency_khz": 810000,
+   "default_frequency_khz": 810000,
+   "delta_khz": 0
+  },
+  {
+   "domain": "memory",
+   "index": 129,
+   "frequency_khz": 5001000,
+   "default_frequency_khz": 5001000,
+   "delta_khz": 0
+  },
+  {
+   "domain": "memory",
+   "index": 130,
+   "frequency_khz": 6901000,
+   "default_frequency_khz": 6801000,
+   "delta_khz": 100000
+  },
+  {
+   "domain": "memory",
+   "index": 131,
+   "frequency_khz": 7101000,
+   "default_frequency_khz": 7001000,
+   "delta_khz": 100000
+  }
+ ]
+}

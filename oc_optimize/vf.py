@@ -34,6 +34,9 @@ class VfConfig:
     max_trials: int = 200
 
     def __post_init__(self):
+        # 700 and 700.0 are one setting, but not one JSON text: a campaign's
+        # checksum must not depend on which of them was typed.
+        self.min_mv, self.max_mv = float(self.min_mv), float(self.max_mv)
         if self.step_mhz % CORE_STEP_MHZ or self.step_mhz <= 0:
             raise ValueError(f"Offset step must be a positive multiple of {CORE_STEP_MHZ} MHz")
         if not self.min_mv < self.max_mv:
@@ -114,6 +117,13 @@ OUTCOME = {"passed": "pass", "unstable": "fail", "driver_reset": "fail", "inconc
            "limit": "inconclusive"}
 
 
+def outcome_line(record):
+    """One progress line per finished trial: the outcome and, unless it
+    passed, why (an inconclusive point names its limit or fault)."""
+    outcome, fault = record.get("outcome"), record.get("fault")
+    return f"{'':10}-> {outcome}" + (f": {fault}" if fault and outcome != "passed" else "")
+
+
 def characterize(session, bins, config, campaign, completed=None, progress=print):
     """Bracket and confirm each bin. ``completed`` maps (phase, point, offset)
     to finished trial records for deterministic resume."""
@@ -131,6 +141,7 @@ def characterize(session, bins, config, campaign, completed=None, progress=print
             trials += 1
             progress(f"{phase:9} {point.voltage_mv:7.2f} mV  point {point.index:3}  {offset:+4d} MHz")
             completed[key] = session.trial(point_spec(point, offset, workloads, seconds, campaign, phase))
+            progress(outcome_line(completed[key]))
         return completed[key]
 
     try:
@@ -161,6 +172,11 @@ def characterize(session, bins, config, campaign, completed=None, progress=print
             result.stable_offset_mhz = bracket.stable
             result.first_failed_offset_mhz = bracket.ceiling
             result.coverage = bracket.status
+            confirmed = result.confirmed_offset_mhz
+            progress(f"bin {point.voltage_mv:7.2f} mV  point {point.index:3}: {result.coverage}; "
+                     + (f"confirmed {confirmed:+d} MHz" if confirmed is not None else "no confirmed offset")
+                     + (f"; inconclusive at {', '.join(f'{o:+d}' for o in result.inconclusive)} MHz"
+                        if result.inconclusive else ""))
             if result.confirmed_offset_mhz is not None:
                 # Neighbouring bins start one step below this bin's result.
                 hint = result.confirmed_offset_mhz - config.step_mhz
