@@ -29,7 +29,9 @@
 param(
     [Parameter(Mandatory)] [string] $Native,
     [string] $Out = 'dist',
-    [string] $Work = (Join-Path ([IO.Path]::GetTempPath()) 'oc-optimize-pyinstaller')
+    [string] $Work = (Join-Path ([IO.Path]::GetTempPath()) 'oc-optimize-pyinstaller'),
+    # Source commit recorded in provenance.json (default: HEAD of this checkout).
+    [string] $Commit = ''
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -87,6 +89,21 @@ $sums = Get-ChildItem $zip | ForEach-Object {
 # sha256sum format with LF endings: `sha256sum -c` reads a CR as part of the file name.
 [IO.File]::WriteAllText((Join-Path $Out 'SHA256SUMS'), (($sums -join "`n") + "`n"), [Text.Encoding]::ASCII)
 $sums
+
+# Provenance: the commit, version and zip hash this candidate was built from.
+# Verification and publication check the same bytes against this record.
+if (-not $Commit) {
+    $Commit = git -C $root rev-parse HEAD 2>$null
+    if ($LASTEXITCODE -ne 0) { $Commit = '' }
+}
+if ($Commit) {
+    python (Join-Path $root 'tools/release_provenance.py') make $Out --commit $Commit --source $root | Out-Null
+    if ($LASTEXITCODE) { throw 'Could not write provenance.json' }
+    python (Join-Path $root 'tools/release_provenance.py') verify $Out --commit $Commit
+    if ($LASTEXITCODE) { throw 'Candidate provenance does not verify' }
+} else {
+    Write-Warning 'No source commit known (pass -Commit): provenance.json not written; this build cannot be released.'
+}
 Get-ChildItem -Recurse -File $bundle | Measure-Object Length -Sum | ForEach-Object {
     'bundle: {0} files, {1:N1} MB' -f $_.Count, ($_.Sum / 1MB)
 }
