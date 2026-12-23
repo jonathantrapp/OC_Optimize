@@ -235,7 +235,10 @@ def operating(state):
         if not state.get("coupled_core_curve", True):
             freq += state["offsets"]["core"]
     elif load:
-        reachable = [p for p in curve if p[1] <= STOCK_PEAK_MV]
+        # ``heavy_load_mv``: heavy loads are power limited to this voltage; only
+        # a light load lets the clock climb to the top of the curve.
+        peak = STOCK_PEAK_MV if load["kind"] == "light" else state.get("heavy_load_mv", STOCK_PEAK_MV)
+        reachable = [p for p in curve if p[1] <= peak]
         top = max(f for _, _, f in reachable)
         mv = min(v for _, v, f in reachable if f >= top)
         freq = top + (0 if state.get("coupled_core_curve", True) else state["offsets"]["core"])
@@ -259,6 +262,6 @@ def unstable(state):
     stock = max((f for _, v, f in state["curve"] if v <= mv), default=freq)
     if freq > stock + headroom(state, mv):
         return "core"
-    if pstate == "P0" and load["kind"] in ("vram", "mixed", "vulkan", "memtest") and state["offsets"]["memory"] > state["memory_max"]:
+    if pstate == "P0" and load["kind"] in ("vram", "mixed", "vulkan", "light", "memtest") and state["offsets"]["memory"] > state["memory_max"]:
         return "memory"
     return None

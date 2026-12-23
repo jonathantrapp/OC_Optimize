@@ -108,7 +108,25 @@ def workload_text(workloads, hold=False):
         span = f"{seconds / 60:.0f} min" if seconds >= 120 else f"{seconds:.0f} s"
         label = ("External load" if hold else "Idle") if name == "idle" else name
         parts.append(f"{label} {span}")
-    return ", ".join(parts)
+    return ", ".join(collapse(parts))
+
+
+def collapse(parts):
+    """Repeated runs of up to four entries as ``20 × (a, b, c)``."""
+    out, i = [], 0
+    while i < len(parts):
+        for size in range(1, 5):
+            cycle, count = parts[i:i + size], 1
+            while parts[i + count * size:i + (count + 1) * size] == cycle:
+                count += 1
+            if count >= 3:
+                out.append(f"{count} × ({', '.join(cycle)})")
+                i += count * size
+                break
+        else:
+            out.append(parts[i])
+            i += 1
+    return out
 
 
 STATUS_ROLE = Qt.ItemDataRole.UserRole + 2

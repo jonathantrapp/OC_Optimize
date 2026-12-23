@@ -501,6 +501,18 @@ class ProfileValidationTests(unittest.TestCase):
         profile, _ = profiles.validate_profile(self.session(points, "passed"), profile, 10, 1)
         self.assertEqual(profile["tier"], "extended")
 
+    def test_full_pass_that_never_reached_the_curve_top_is_not_a_daily_candidate(self):
+        points = curve(6, 750, 50)
+        for voltage, tier in ((750.0, "extended"), (points[3].voltage_mv, "daily-candidate")):
+            with self.subTest(voltage=voltage):
+                session = self.session(points, "passed")
+                samples = [{"workload": "light", "voltage_mv": voltage}, {"workload": "mixed", "voltage_mv": 900.0}]
+                session.trial = lambda spec, samples=samples: {"id": "t3", "outcome": "passed", "fault": None,
+                                                               "samples": samples}
+                profile, _ = profiles.validate_profile(session, profile_for(points, tier="extended"), 180, 20)
+                self.assertEqual(profile["tier"], tier, profile["validation"][-1])
+                self.assertEqual(profile["validation"][-1]["curve_top_reached"], tier == "daily-candidate")
+
     def test_profile_schema_and_consistency_are_validated(self):
         points = curve(6, 750, 50)
         profiles.check_profile(profile_for(points))

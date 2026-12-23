@@ -34,6 +34,7 @@ from oc_optimize.nvoc import (
     telemetry,
     voltage_lock_mv,
 )
+from oc_optimize.budget import validation_seconds
 from oc_optimize.profiles import build_curve, validation_plan
 from oc_optimize.safety import (
     CandidateFailure,
@@ -373,7 +374,12 @@ class TargetAndWorkloadTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_entry("idle@1", 30)
         plan = validation_plan({"memory_offset_mhz": 100}, 120, 20)
-        self.assertEqual(plan.count("idle@5"), 6)
+        self.assertGreaterEqual(plan.count("light@20"), 20)
+        for i, entry in enumerate(plan):  # every light segment follows a sudden drop from heavy load
+            if entry.startswith("light"):
+                self.assertTrue(plan[i - 1].startswith("mixed"), plan[i - 1:i + 1])
+        self.assertIn("idle@5", plan)
+        self.assertEqual(validation_seconds(120, 20, memory=True), sum(parse_entry(e, 120)[1] for e in plan))
         self.assertIn("vram@120", plan)
         self.assertEqual(plan[-1], "mixed@1200")
 

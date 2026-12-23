@@ -94,11 +94,11 @@ class Commands:
         return self._spec("VRAM characterization", "hardware-vram-scan", args, bounds, seconds)
 
     def validate(self, profile_path, seconds=180, soak_minutes=20, memory=False):
-        plan_s = 3 * seconds + 6 * 15 + (seconds if memory else 0) + soak_minutes * 60
+        plan_s = budget.validation_seconds(seconds, soak_minutes, memory)
         return self._spec("Profile validation", "hardware-validate-profile",
                           ["--profile", str(profile_path), "--seconds", str(seconds), "--soak-minutes", str(soak_minutes)],
                           [f"Whole curve of {Path(profile_path).name}, no voltage lock",
-                           f"CUDA, Vulkan, mixed at {seconds} s each, 6 load transitions, {soak_minutes} min heat soak"],
+                           f"CUDA, Vulkan, mixed at {seconds} s each, {budget.LOAD_DROP_CYCLES} load drops, {soak_minutes} min heat soak"],
                           plan_s)
 
     def stock_test(self, workloads=("cuda", "vram", "vulkan", "mixed"), seconds=20):

@@ -281,7 +281,7 @@ def markdown(data, profiles):
               f"{p['margin_mhz']} | {p['memory_offset_mhz']} | "
               f"{'; '.join(v['outcome'] for v in p.get('validation') or []) or 'none'} |" for p in profiles]
     lines += ["", "Tiers: screening = short single-workload pass; extended = locked-bin multi-workload "
-              "confirmation; daily-candidate = whole curve passed CUDA, Vulkan, mixed, transitions, VRAM and "
+              "confirmation; daily-candidate = whole curve passed CUDA, Vulkan, mixed, load drops, VRAM and "
               "a heat soak. A daily candidate still needs your own game/benchmark validation.", ""]
     return "\n".join(lines)
 

@@ -17,6 +17,7 @@ def main():
     parser.add_argument("--json-out")
     parser.add_argument("--vulkan-only", action="store_true")
     parser.add_argument("--vulkan", action="store_true")
+    parser.add_argument("--vulkan-width", type=int, default=1280)
     parser.add_argument("--kernel-types")
     parser.add_argument("--kernel-mixture", default="")
     parser.add_argument("--profile")
@@ -32,7 +33,8 @@ def main():
             sys.exit(2)
     path = os.environ["FAKE_GPU_STATE"]
     scale = float(os.environ.get("FAKE_TIME_SCALE", ".05"))
-    kind = "vulkan" if args.vulkan_only else "vram" if args.kernel_types else "mixed" if args.vulkan else "cuda"
+    graphics = "light" if args.vulkan_width < 1280 else "vulkan"
+    kind = graphics if args.vulkan_only else "vram" if args.kernel_types else "mixed" if args.vulkan else "cuda"
     run_s = max(.6, args.duration * scale)
     with gpu.State(path) as state:
         state["load"] = {"kind": kind, "until": time.time() + run_s + 1, "pid": os.getpid()}

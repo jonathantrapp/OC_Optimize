@@ -58,6 +58,13 @@ def _app():
 
 @unittest.skipUnless(HAVE_QT, "PySide6 not installed")
 class ProvenanceAndDeviceTests(unittest.TestCase):
+    def test_repeated_workload_cycles_are_collapsed(self):
+        from oc_optimize_gui.widgets.delegates import workload_text
+
+        self.assertEqual(workload_text(["cuda@180", *["mixed@10", "light@20", "idle@5"] * 20, "mixed@1200"]),
+                         "cuda 3 min, 20 × (mixed 10 s, light 20 s, Idle 5 s), mixed 20 min")
+        self.assertEqual(workload_text(["cuda@60", "mixed@60"]), "cuda 60 s, mixed 60 s")
+
     def test_provenance_never_upgrades_unknown_modes(self):
         from oc_optimize_gui.provenance import Provenance, from_mode, from_record
 

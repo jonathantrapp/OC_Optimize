@@ -131,7 +131,7 @@ class OptimizePage(Page):
         rows = (("gate", "1  Integration gate", "Unlocks experimental writes for this GPU, driver and binaries (30 days)"),
                 ("vram", "2  VRAM characterization", "Memory offset bracket with integrity and bandwidth checks"),
                 ("vf", "3  V/F characterization", "Per-voltage point offsets under a voltage lock; writes candidate profiles"),
-                ("validate", "4  Validate a candidate", "Whole curve, no lock, CUDA/Vulkan/mixed, transitions, heat soak"))
+                ("validate", "4  Validate a candidate", "Whole curve, no lock, CUDA/Vulkan/mixed, load drops, heat soak"))
         for r, (key, title, text) in enumerate(rows):
             chip = StatusChip("pending", "not run")
             run = button("Run", lambda _=False, k=key: self._run(k))

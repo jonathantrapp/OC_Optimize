@@ -8,8 +8,8 @@ Tiers (each is stated in every exported profile):
                        multi-workload confirmation at its locked voltage.
 * ``daily-candidate``  the complete curve (and memory offset, if any) then
                        passed ``hardware-validate-profile``: unlocked operation
-                       across CUDA, Vulkan, mixed, VRAM and load transitions
-                       plus a heat soak. Still a *candidate*: games and
+                       across CUDA, Vulkan, mixed, VRAM and sudden load drops
+                       to the top of the curve, plus a heat soak. Still a *candidate*: games and
                        benchmarks you rely on need their own validation.
 
 Profiles are data files. OC Optimize never applies a profile at startup and
@@ -21,7 +21,8 @@ import json
 import re
 from pathlib import Path
 
-from .hardware import TrialSpec
+from .budget import LOAD_DROP_CYCLE, LOAD_DROP_CYCLES
+from .hardware import VOLTAGE_TOLERANCE_MV, TrialSpec
 from .model import ScanError, finite_number
 from .vfcurve import MAX_STEP_MHZ
 from .nvoc import NATIVE_MAX_LOCK_MV, NATIVE_MEMORY_MHZ, NATIVE_POINT_MHZ, UUID, Authorization, utc_now
@@ -247,11 +248,20 @@ def check_profile(profile):
 
 def validation_plan(profile, seconds, soak_minutes):
     plan = [f"cuda@{seconds}", f"vulkan@{seconds}", f"mixed@{seconds}"]
-    plan += ["mixed@10", "idle@5"] * 6  # load transitions
+    plan += [f"{name}@{length}" for name, length in LOAD_DROP_CYCLE] * LOAD_DROP_CYCLES
     if profile.get("memory_offset_mhz"):
         plan.append(f"vram@{seconds}")
     plan.append(f"mixed@{soak_minutes * 60}")  # heat soak
     return tuple(plan)
+
+
+def curve_top_reached(profile, samples):
+    """Whether a light load ran at the voltage where the curve reaches its
+    highest clock. If not, the load drops never tested the top of the curve."""
+    top = max(row["target_mhz"] for row in profile["points"])
+    voltage = min(row["voltage_mv"] for row in profile["points"] if row["target_mhz"] >= top - .5)
+    return any(s.get("workload") == "light" and (s.get("voltage_mv") or 0) >= voltage - VOLTAGE_TOLERANCE_MV
+               for s in samples)
 
 
 def profile_authorization(profile):
@@ -292,10 +302,18 @@ def validate_profile(session, profile, seconds=180, soak_minutes=20):
     )
     record = session.trial(spec)
     entry = {"at": utc_now(), "trial": record["id"], "outcome": record["outcome"], "fault": record["fault"],
-             "mode": mode, "seconds": seconds, "soak_minutes": soak_minutes, "plan": list(spec.workloads)}
+             "mode": mode, "seconds": seconds, "soak_minutes": soak_minutes, "plan": list(spec.workloads),
+             "curve_top_reached": curve_top_reached(profile, record.get("samples") or ())}
     profile["validation"].append(entry)
     full_length = seconds >= DAILY_MIN_SECONDS and soak_minutes >= DAILY_MIN_SOAK_MINUTES
-    if record["outcome"] == "passed" and full_length:
+    if record["outcome"] == "passed" and full_length and not entry["curve_top_reached"]:
+        entry["note"] = ("the light load never reached the top of the curve, so the load drops did not test it: "
+                         "not a daily-candidate")
+        if profile["tier"] == "daily-candidate":
+            profile["tier"] = "extended"
+            profile.setdefault("revoked", []).append({"at": utc_now(), "trial": record["id"], "outcome": "passed",
+                                                      "fault": entry["note"], "from": "daily-candidate"})
+    elif record["outcome"] == "passed" and full_length:
         profile["tier"] = "daily-candidate"
     elif record["outcome"] == "passed":
         entry["note"] = (f"shortened plan: daily-candidate needs >= {DAILY_MIN_SECONDS} s per workload and a "
