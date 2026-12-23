@@ -80,6 +80,7 @@ def register_campaign(db, campaign, config, resume):
         stored = json.loads(row[0])
         if stored.get("sha256") != sha:
             old = stored.get("config") or {}
+            config = json.loads(json.dumps(config))  # tuples become lists, as stored
             keys = sorted(key for key in {*old, *config} if old.get(key) != config.get(key))
             inner = sorted(key for key in {*(old.get("config") or {}), *(config.get("config") or {})}
                            if (old.get("config") or {}).get(key) != (config.get("config") or {}).get(key))

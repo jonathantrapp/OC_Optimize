@@ -34,6 +34,9 @@ class VfConfig:
     max_trials: int = 200
 
     def __post_init__(self):
+        # 700 and 700.0 are one setting, but not one JSON text: a campaign's
+        # checksum must not depend on which of them was typed.
+        self.min_mv, self.max_mv = float(self.min_mv), float(self.max_mv)
         if self.step_mhz % CORE_STEP_MHZ or self.step_mhz <= 0:
             raise ValueError(f"Offset step must be a positive multiple of {CORE_STEP_MHZ} MHz")
         if not self.min_mv < self.max_mv:
