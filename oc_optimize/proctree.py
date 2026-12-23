@@ -175,6 +175,8 @@ class ProcessTree:
                     self._members[pid] = handle
 
     def _members_exited(self, deadline):
+        if os.name != "nt":
+            return True  # POSIX: an empty process group is the confirmation
         kernel32 = _kernel32()
         for pid, handle in list(self._members.items()):
             wait = max(0, int((deadline - time.monotonic()) * 1000))
