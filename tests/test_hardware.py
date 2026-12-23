@@ -394,6 +394,20 @@ class OperatingPointTests(unittest.TestCase):
         self.assertIsNone(problem)
         self.assertEqual(summary["in_target_fraction"], 1)
 
+    def test_first_sample_after_a_load_change_is_paired_with_the_previous_voltage(self):
+        # Measured 2026-12-23: right after a load ended, the next one's first sample read an averaged
+        # 1589 MHz with the idle voltage, 668.75 mV.
+        curve = {"curve": [(650.0, 1170.0), (900.0, 1920.0), (1050.0, 2115.0)]}
+        samples = [sample(voltage_mv=668.75, clock_mhz=1589.0), *self.samples(voltage_mv=1050.0, clock_mhz=2100.0)]
+        before = sample(voltage_mv=1050.0, clock_mhz=2080.0)
+        self.assertIsNone(operating_point(samples, curve, previous=before)[1])
+        self.assertIs(operating_point(samples, curve)[1][0], ControlFailure)
+        # Above the curve at the higher voltage too, or a second sample still over it: a failure.
+        samples[0]["clock_mhz"] = 2160.0
+        self.assertIs(operating_point(samples, curve, previous=before)[1][0], ControlFailure)
+        samples[:1] = [sample(voltage_mv=668.75, clock_mhz=1589.0), sample(voltage_mv=668.75, clock_mhz=1580.0)]
+        self.assertIs(operating_point(samples, curve, previous=before)[1][0], ControlFailure)
+
     def test_unreached_bin_is_inconclusive_not_a_pass(self):
         _, problem = operating_point(self.samples(voltage_mv=875.0, clock_mhz=1750.0),
                                      {"voltage_mv": 900.0, "frequency_mhz": 1800.0})

@@ -379,13 +379,16 @@ def window_voltage(samples, i):
     return voltage
 
 
-def operating_point(samples, expect, configured=None, limit_w=None):
+def operating_point(samples, expect, configured=None, limit_w=None, previous=None):
     """Summarize loaded samples after warm-up and test them against ``expect``.
 
     ``configured`` is the (lowest, highest) configured frequency of the locked
     point read back from the driver around the workload. The default plane
     moves with temperature, so this live value, not the baseline default plus
     offset, is what the driver is asked to run.
+
+    ``previous`` is the trial's last sample before this workload: the first
+    clock reading here is an average that reaches back to it.
 
     Returns (summary, verdict) where verdict is None (in target), or a tuple
     (exception class, message).
@@ -443,8 +446,9 @@ def operating_point(samples, expect, configured=None, limit_w=None):
             return summary, (ControlFailure, f"{len(over)} of {len(samples)} samples ran above the requested "
                                              f"{ceiling} MHz (peak {max(over)} MHz)")
     if "curve" in expect:
-        over = [s for i, s in enumerate(samples)
-                if (target := curve_target(expect["curve"], window_voltage(samples, i))) is not None
+        history = [previous] if previous else []
+        over = [s for i, s in enumerate(samples, len(history))
+                if (target := curve_target(expect["curve"], window_voltage(history + samples, i))) is not None
                 and s["clock_mhz"] > target + CLOCK_TOLERANCE_MHZ]
         if over:
             return summary, (ControlFailure, f"{len(over)} of {len(samples)} samples ran above the applied V/F curve")
@@ -901,6 +905,7 @@ class HardwareSession:
 
     def run_workload(self, record, workload, spec, cursor, persist=True, seconds=None, grace=None):
         seconds = seconds or spec.seconds
+        previous = record["samples"][-1] if record["samples"] else None
         grace = WORKLOAD_GRACE_S if grace is None else grace
         samples = []
         with _workload_folder(record) as folder:
@@ -1000,7 +1005,7 @@ class HardwareSession:
                 expect = {**expect, "curve": [(mv, max([mhz] + [c[i][1] for c in live if c and len(c) > i
                                                                 and c[i][0] == mv]))
                                               for i, (mv, mhz) in enumerate(expect["curve"])]}
-        summary, problem = operating_point(samples, expect, configured, self.baseline.factory_limit_w)
+        summary, problem = operating_point(samples, expect, configured, self.baseline.factory_limit_w, previous)
         record["operating"][workload.name] = summary
         if workload.name in ("vram", "memtest") and spec.memory_mhz and summary.get("p0_memory_mhz") is None:
             raise ControlFailure(f"VRAM offset verification requires P0 throughout loaded samples: {summary}")
