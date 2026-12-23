@@ -22,7 +22,7 @@ import re
 from pathlib import Path
 
 from .budget import LOAD_DROP_CYCLE, LOAD_DROP_CYCLES
-from .hardware import VOLTAGE_TOLERANCE_MV, TrialSpec
+from .hardware import CLOCK_TOLERANCE_MHZ, TrialSpec
 from .model import ScanError, finite_number
 from .vfcurve import MAX_STEP_MHZ
 from .nvoc import NATIVE_MAX_LOCK_MV, NATIVE_MEMORY_MHZ, NATIVE_POINT_MHZ, UUID, Authorization, utc_now
@@ -255,13 +255,15 @@ def validation_plan(profile, seconds, soak_minutes):
     return tuple(plan)
 
 
-def curve_top_reached(profile, samples):
-    """Whether a light load ran at the voltage where the curve reaches its
-    highest clock. If not, the load drops never tested the top of the curve."""
+def curve_top_reached(profile, record):
+    """Whether a light load ran at the highest clock of the curve. If not, the
+    load drops never tested the top of the curve. The driver's default plane
+    moves with temperature, so the live curve top counts when it is lower."""
     top = max(row["target_mhz"] for row in profile["points"])
-    voltage = min(row["voltage_mv"] for row in profile["points"] if row["target_mhz"] >= top - .5)
-    return any(s.get("workload") == "light" and (s.get("voltage_mv") or 0) >= voltage - VOLTAGE_TOLERANCE_MV
-               for s in samples)
+    if live := (record.get("readback") or {}).get("configured_curve"):
+        top = min(top, max(mhz for _, mhz in live))
+    return any(s.get("workload") == "light" and (s.get("clock_mhz") or 0) >= top - 2 * CLOCK_TOLERANCE_MHZ
+               for s in record.get("samples") or ())
 
 
 def profile_authorization(profile):
@@ -303,7 +305,7 @@ def validate_profile(session, profile, seconds=180, soak_minutes=20):
     record = session.trial(spec)
     entry = {"at": utc_now(), "trial": record["id"], "outcome": record["outcome"], "fault": record["fault"],
              "mode": mode, "seconds": seconds, "soak_minutes": soak_minutes, "plan": list(spec.workloads),
-             "curve_top_reached": curve_top_reached(profile, record.get("samples") or ())}
+             "curve_top_reached": curve_top_reached(profile, record)}
     profile["validation"].append(entry)
     full_length = seconds >= DAILY_MIN_SECONDS and soak_minutes >= DAILY_MIN_SOAK_MINUTES
     if record["outcome"] == "passed" and full_length and not entry["curve_top_reached"]:

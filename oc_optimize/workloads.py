@@ -12,8 +12,8 @@ Coverage and what each verdict can and cannot detect:
 * ``vulkan`` Headless Vulkan render load (FurMark-style). Detects device loss
              and engine errors and reports FPS. It has no pixel-correctness
              check, so it cannot detect silent rendering artifacts.
-* ``light``  A small Vulkan render that should run at the top of the V/F curve
-             instead of at the power limit. Same detection limits as ``vulkan``.
+* ``light``  One CUDA memory kernel with a small Vulkan render: low power, so the
+             card runs at the top of the V/F curve instead of the power limit.
 * ``mixed``  CUDA validation and the Vulkan render load concurrently.
 * ``cuda-check`` GEMM-only CUDA with validation: a fixed amount of work per
              run, so its TFLOPS (per MHz of effective clock) is the stock
@@ -86,11 +86,15 @@ WORKLOADS = {
                            min_seconds=20, description="Deterministic GEMM-only stock throughput reference"),
     "vulkan": Workload("vulkan", ("--vulkan-only", "--vulkan"), verdict=False, graphics=True,
                        description="Vulkan graphics render load"),
-    # Small frame, few layers: meant to leave power headroom so the clock climbs
-    # to the top of the curve, where heavy (power limited) loads never run.
-    "light": Workload("light", ("--vulkan-only", "--vulkan", "--vulkan-width", "640", "--vulkan-height", "360",
-                                "--vulkan-iters", "16", "--vulkan-shells", "2", "--vulkan-particles", "0"),
-                      verdict=False, graphics=True, description="Light Vulkan render at the top of the curve"),
+    # Top clock at low power, as in a game when load drops. Measured on GA104 /
+    # 617.42 (2026-12-23) on a curve capped at 1935 MHz: 1930 MHz at about 115 W.
+    # A small Vulkan render alone drops to P3 (780 MHz); the CUDA kernel holds
+    # the clocks up.
+    "light": Workload("light", ("--profile", "low-vram", "--precisions", "fp32", "--kernel-types", "memset",
+                                "--kernel-mixture", "memset:1", "--validate-interval", "3", "--vulkan",
+                                "--vulkan-width", "640", "--vulkan-height", "360", "--vulkan-iters", "16",
+                                "--vulkan-shells", "2", "--vulkan-particles", "0"),
+                      graphics=True, description="Low-power load at the top of the curve"),
     "mixed": Workload("mixed", (*CUDA_BASE, "--vulkan"), graphics=True,
                       description="CUDA validation with concurrent Vulkan rendering"),
     "memtest": Workload("memtest", (), verdict=False, program="memtest", min_seconds=memtest.MIN_SECONDS,

@@ -127,7 +127,7 @@ SQLite in WAL mode (`synchronous=FULL`), one controller per database (OS file lo
 | `cuda` | stressor compute kernels with CPU-reference validation | verdict `pass`, validations > 0, zero detector errors, the requested duration |
 | `vram` | memcpy/memset/transpose/elementwise, `--verify-slab` at 60 %, resident re-check every 1 s, plus 640×360 Vulkan | as above, plus P0 and the expected memory clock; the work rate is the elements produced per second |
 | `vulkan` | `--vulkan-only` graphics | exit 0, frames rendered, no engine error (no pixel verification) |
-| `light` | `--vulkan-only` at 640×360 with few layers | as `vulkan`; meant to run at the top of the curve instead of at the power limit |
+| `light` | one CUDA memory kernel plus 640×360 Vulkan with few layers | both; low power, so the card runs at the top of the curve (measured on the RTX 3070: 1912–1930 MHz of a 1935 MHz cap at about 117 W) |
 | `mixed` | CUDA plus Vulkan | both |
 | `idle@N` | no load | settings survive, telemetry valid (load transitions) |
 

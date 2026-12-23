@@ -503,10 +503,12 @@ class ProfileValidationTests(unittest.TestCase):
 
     def test_full_pass_that_never_reached_the_curve_top_is_not_a_daily_candidate(self):
         points = curve(6, 750, 50)
-        for voltage, tier in ((750.0, "extended"), (points[3].voltage_mv, "daily-candidate")):
-            with self.subTest(voltage=voltage):
+        cap = profile_for(points)["cap_mhz"]
+        # Measured: a light render alone fell to P3 at 780 MHz; loaded clocks sit just under the target.
+        for clock, tier in ((780.0, "extended"), (cap - 5, "daily-candidate")):
+            with self.subTest(clock=clock):
                 session = self.session(points, "passed")
-                samples = [{"workload": "light", "voltage_mv": voltage}, {"workload": "mixed", "voltage_mv": 900.0}]
+                samples = [{"workload": "light", "clock_mhz": clock}, {"workload": "mixed", "clock_mhz": cap}]
                 session.trial = lambda spec, samples=samples: {"id": "t3", "outcome": "passed", "fault": None,
                                                                "samples": samples}
                 profile, _ = profiles.validate_profile(session, profile_for(points, tier="extended"), 180, 20)
