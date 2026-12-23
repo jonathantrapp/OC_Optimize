@@ -59,6 +59,11 @@ def parser():
     diag.add_argument("--samples", type=int, default=10, help="Idle telemetry samples, 0.5 s apart")
     diag.add_argument("--out", type=Path, default=Path("oc-optimize-diagnostics.json"))
 
+    compat = commands.add_parser("compat-report",
+                                 help="Capability assessment of diagnostic exports (read-only; never enables writes)")
+    compat.add_argument("exports", nargs="+", type=Path, help="diagnostic-export JSON files")
+    compat.add_argument("--json", type=Path, help="Also write the assessment as JSON")
+
     estimate = commands.add_parser("estimate", help="Estimate hardware campaign trials and runtime")
     estimate.add_argument("--voltage-points", type=int, default=8)
     estimate.add_argument("--offset-min-mhz", type=int, default=-150)
@@ -201,6 +206,7 @@ TOOLS = {
     "benchmark": ("benchmark", "command"), "hardware-report": ("hwreport", "command"),
     "import-3dmark": ("history", "import_3dmark_command"), "self-test": ("selftest", "command"),
     "diagnostic-export": ("diagnostics", "command"),
+    "compat-report": ("compat", "command"),
 }
 
 

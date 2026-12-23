@@ -55,6 +55,12 @@ body:
       description: The `manifest_ok` and `interface_ok` values from `doctor`. Do not paste doctor.json as is, because it contains file paths.
       placeholder: "manifest_ok: true, interface_ok: true"
   - type: textarea
+    id: compat
+    attributes:
+      label: Compatibility report (optional)
+      description: Output of `oc-optimize compat-report` on your exports (see the tester guide). It never unlocks tuning.
+      render: text
+  - type: textarea
     id: notes
     attributes:
       label: Anything else
@@ -64,7 +70,7 @@ body:
     attributes:
       label: Before you send
       options:
-        - label: I attached diagnostics.json (drag it into the "Anything else" box), and I read it first.
+        - label: I attached two diagnostics exports from two different boots (drag them into the "Anything else" box), and I read them first.
           required: true
         - label: It has no GPU UUID, serial number, user name, computer name or file path in it.
           required: true

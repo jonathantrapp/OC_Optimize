@@ -46,6 +46,22 @@ def pseudonym(uuid):
     return "gpu-" + hashlib.sha256(("oc-optimize-diagnostics:" + uuid.lower()).encode()).hexdigest()[:16]
 
 
+def boot_ref(ref, now=None):
+    """A one-way reference to the current boot (so Stage R can require two
+    boots) without revealing the boot time: hashed with the GPU pseudonym,
+    from the boot time rounded to the minute."""
+    now = time.time() if now is None else now
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.GetTickCount64.restype = ctypes.c_uint64
+        booted = now - kernel32.GetTickCount64() / 1000
+    else:
+        booted = now - time.monotonic()
+    return "boot-" + hashlib.sha256(f"oc-optimize-boot:{ref}:{round(booted / 60)}".encode()).hexdigest()[:12]
+
+
 def _identity(info):
     out = {key: info.get(key) for key in INFO_FIELDS if isinstance(info, dict) and key in info}
     if isinstance(info, dict) and isinstance(info.get("arch"), dict):
@@ -113,7 +129,7 @@ def collect(driver, *, samples=10, interval_s=.5, driver_version=None, native=No
         "app": {"version": __version__, "frozen": bool(getattr(sys, "frozen", False)),
                 "python": platform.python_version(), "native_interface": INTERFACE},
         "system": {"os": platform.system(), "release": platform.release(), "version": platform.version(),
-                   "machine": platform.machine()},
+                   "machine": platform.machine(), "boot_ref": boot_ref(pseudonym(driver.gpu))},
         "native": native or {},
         "gpu": {"ref": pseudonym(driver.gpu), "identity": _identity(info),
                 "pci": {"device_id": device_hex(capability.device_id),
