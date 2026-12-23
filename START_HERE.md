@@ -1,4 +1,4 @@
-# 0.2.0-alpha.1: start here
+# 0.2.0-alpha.2: start here
 
 **Just looking?** Start `OC Optimize.cmd`. The desktop app opens in a simulated session and touches no GPU. To watch your card read-only, see [docs/install.md](docs/install.md). Writes are possible only on the validated RTX 3070 FE ([compatibility](docs/hardware-compatibility.md)).
 
@@ -16,19 +16,19 @@ $db = (Resolve-Path '.\local\windows.sqlite3').Path
 if ($LASTEXITCODE -ne 0) { throw 'Version check failed' }
 ```
 
-Confirm the version is **0.2.0-alpha.1**. Then run once:
+Confirm the version is **0.2.0-alpha.2**. Then run once:
 
 ```powershell
-.\oc-optimize.cmd --db $db hardware-integration-test --supervised --gpu $gpu --out local\gate-0.2a1.json
+.\oc-optimize.cmd --db $db hardware-integration-test --supervised --gpu $gpu --out local\gate-0.2a2.json
 $gateExit = $LASTEXITCODE
-.\oc-optimize.cmd --db $db hardware-report --out local\report-0.2a1
+.\oc-optimize.cmd --db $db hardware-report --out local\report-0.2a2
 if ($gateExit -ne 0) { throw 'Integration stopped. Read the failed stage and hardware report.' }
 ```
 
 Proceed to characterization only after **Integration test PASSED**. If the application reports an unverified rollback or emergency stop, stop workloads and use the same window and database:
 
 ```powershell
-.\oc-optimize.cmd --db $db hardware-recover --supervised --gpu $gpu --out local\recover-0.2a1.json
+.\oc-optimize.cmd --db $db hardware-recover --supervised --gpu $gpu --out local\recover-0.2a2.json
 if ($LASTEXITCODE -ne 0) { throw 'Read the recovery message before continuing' }
-.\oc-optimize.cmd --db $db hardware-check --gpu $gpu --samples 3 --out local\stock-after-0.2a1.json
+.\oc-optimize.cmd --db $db hardware-check --gpu $gpu --samples 3 --out local\stock-after-0.2a2.json
 ```

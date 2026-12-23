@@ -1,4 +1,4 @@
-# Hardware compatibility (0.2.0-alpha.1)
+# Hardware compatibility (0.2.0-alpha.2)
 
 OC Optimize does **not** support NVIDIA GPUs in general. One exact board is
 a validated target. Every other recognised NVIDIA GPU is read-only. This page
@@ -36,7 +36,17 @@ emulator presents a synthetic identity from
 first write. These fixtures are not measurements and not authorization; the
 test fails if any of them could write.
 
-## What 0.2.0-alpha.1 itself was tested on
+## What 0.2.0-alpha.2 itself was tested on
+
+The set of supported cards is unchanged. On 2026-12-23, development code from
+this release cycle passed the integration gate on the reference RTX 3070 FE,
+and two curves ran through the new load drops there
+([release notes](RELEASE_NOTES_0.2.0-alpha.2.md#physical-evidence)). Physical
+checks of the release build itself, if any, are in its `VERIFICATION.md`.
+Re-run the integration gate before any write: a gate is bound to the app
+version.
+
+## What 0.2.0-alpha.1 was tested on
 
 - The desktop app, its job host and the CLI were tested as a frozen Windows
   x64 bundle from an isolated folder, against the simulator and the emulator.
@@ -54,8 +64,6 @@ test fails if any of them could write.
   no longer terminates a running NVOC command and no longer abandons a
   rollback (see the release notes). Ordinary stops were tested on the card;
   a stop that kills the controller process is tested against the emulator only.
-- Before trusting 0.2.0-alpha.1 on the validated card, re-run the integration
-  gate (required anyway: a gate is bound to the app version).
 
 ## How a card becomes validated
 

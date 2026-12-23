@@ -11,8 +11,8 @@ from statistics import mean
 
 from .search import Bracket
 
-# Sudden load drops in whole-curve validation. On 2026-12-07 a curve that passed
-# the steady workloads hung the driver whenever load fell and the clock jumped to
+# Sudden load drops in whole-curve validation. On 2026-12-07 a curve whose
+# points had passed at locked voltages hung the driver whenever load fell and the clock jumped to
 # the top of the curve, after 1-11 minutes of play; six short mixed/idle gaps
 # never exercised that. Heavy load, straight to a light one, then idle.
 LOAD_DROP_CYCLE = (("mixed", 10), ("light", 20), ("idle", 5))

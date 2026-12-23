@@ -92,7 +92,7 @@ Start with 4 bins and a +60 MHz ceiling:
 oc-optimize.cmd --db $db hardware-vf-scan --supervised --gpu $gpu --voltage-points 4 --offset-min-mhz -60 --offset-max-mhz 60 --out local\vf-1.json
 ```
 
-Candidate profiles stay `--margin-mhz` below the highest offset that passed, 75 MHz by default. Up to and including 0.2.0-alpha.1 the default was 30 MHz. Curves built with 30 and 45 MHz passed validation on the RTX 3070 FE and still hung the driver in real use. 75 MHz is a more careful choice, not a measured safe margin. To resume a scan from an earlier version, pass the margin it was started with.
+Candidate profiles stay `--margin-mhz` below the highest offset that passed, 75 MHz by default. Up to and including 0.2.0-alpha.1 the default was 30 MHz. Curves built with 30 and 45 MHz hung the driver in real use on the RTX 3070 FE; the 45 MHz one had first run about 90 minutes of games cleanly. 75 MHz is a more careful choice, not a measured safe margin. To resume a scan from an earlier version, pass the margin it was started with.
 
 - Bins are real driver points between `--min-mv` (default 700) and the **measured stock loaded peak**. Locks above that peak are refused.
 - Each probe locks one point (`set-gpc-volt-lock`), applies a single-point offset and runs the screen workload. The trial passes only if the measured voltage and effective clock reach the locked point and its target (≥ 80 % of loaded samples). Otherwise it's *inconclusive* and the bin ends `unreachable`.

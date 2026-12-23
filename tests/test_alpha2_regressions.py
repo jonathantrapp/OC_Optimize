@@ -766,7 +766,7 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("OC_OPTIMIZE_FROZEN_HOST", workflow)
 
     def test_version_is_current(self):
-        self.assertEqual(oc_optimize.__version__, "0.2.0-alpha.1")
+        self.assertEqual(oc_optimize.__version__, "0.2.0-alpha.2")
 
 
 if __name__ == "__main__":

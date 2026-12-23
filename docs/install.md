@@ -44,7 +44,7 @@ was started with **Run as administrator** (see [troubleshooting](troubleshooting
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Archive .\oc-optimize-windows-x64.zip -Sha256 <hash>
 # or straight from a GitHub release:
-powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Version v0.2.0-alpha.1
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1 -Version v0.2.0-alpha.2
 ```
 
 Options: `-Destination <folder>`, `-AddToPath` (adds the folder to your user

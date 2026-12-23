@@ -98,7 +98,8 @@ class GuidedFlow(QWidget):
          "profiles. Leave the PC alone while it runs."),
         ("validate", "Test candidate stability",
          "Runs the candidate through whole-curve stress, load changes and a heat soak. A pass means it held "
-         "under these tests. It can still hang in a game: that has happened with a curve that passed them."),
+         "under these tests. It can still hang in a game: curves that had hung a PC later passed a short "
+         "version of these tests."),
         ("use", "Use a tested profile",
          "Profiles that passed are marked on the Profiles page. Nothing is applied at startup; you decide when. "
          "If one ever hangs or crashes a game, stop using it, whatever its result here."),

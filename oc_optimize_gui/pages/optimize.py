@@ -90,8 +90,8 @@ class OptimizePage(Page):
         self.screen = spin(10, 300, 30, 5, "s")
         self.confirm = spin(30, 600, 120, 10, "s")
         self.margin = spin(0, 300, DEFAULT_MARGIN_MHZ, 15, "MHz")
-        self.margin.setToolTip("Taken off every tested offset. Curves with 30 and 45 MHz passed validation on the "
-                               "RTX 3070 FE and still hung the driver in real use.")
+        self.margin.setToolTip("Taken off every tested offset. Curves with 30 and 45 MHz hung the driver in "
+                               "real use on the RTX 3070 FE.")
         max_row = QHBoxLayout()
         max_row.addWidget(self.max_auto)
         max_row.addWidget(self.max_mv)
