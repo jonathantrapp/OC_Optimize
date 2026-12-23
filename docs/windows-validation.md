@@ -131,6 +131,8 @@ oc-optimize.cmd --db $db hardware-validate-profile --supervised --gpu $gpu --pro
 
 This applies the whole curve without a lock and runs CUDA, Vulkan and mixed workloads (180 s each), 20 sudden load drops (mixed 10 s, light 20 s, idle 5 s), VRAM if the profile has a memory offset, and a 20-minute mixed heat soak. Throughout, the voltage must stay at or below the cap and the clock must never exceed the curve. A pass with the default durations (at least 60 s per workload and a 10-minute soak) makes the profile `daily-candidate`, provided the light load reached the top of the curve; otherwise the drops did not test it and the tier is withheld. Profiles validated by 0.2.0-alpha.1 or earlier never ran these load drops: validate them again. Any later validation that does not pass revokes that tier. A profile file that fails schema or consistency checks is refused before anything is written.
 
+**A pass does not rule out hangs in games.** The load drops were added because a curve on the RTX 3070 FE hung the driver in a game when its load dropped. When tested on the same card on 2026-12-23, that curve passed all 20 drops, and then 40 quick switches between heavy and light load. A second curve that its user reported hanging passed the drops too. So far the stage has only caught an unstable curve in the emulator. If a profile hangs in real use, stop using it whatever its tier says.
+
 Then validate it in your own workloads. Apply the `.nvoc.csv` manually with stock NVOC, or enter the values in your tool of choice, and re-run section 2 at the profile. Import the 3DMark results with `--configuration cap-900mV`. OC Optimize never applies profiles at startup.
 
 ## 11. Reports
