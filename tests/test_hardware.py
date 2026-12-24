@@ -244,9 +244,21 @@ class NvocAdapterTests(unittest.TestCase):
 
     def test_authorization_stays_inside_native_bounds(self):
         for kwargs in ({"core_max_mhz": 251}, {"memory_max_mhz": 1501}, {"point_min_mhz": -601},
-                       {"core_min_mhz": 15}, {"max_lock_mv": 1101}):
+                       {"core_min_mhz": 15}, {"max_lock_mv": 1101}, {"max_lock_mv": 1100.25},
+                       {"max_lock_mv": float("nan")}, {"max_lock_mv": True}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 Authorization(**kwargs)
+
+    def test_a_fractional_lock_ceiling_is_exact(self):
+        curve = [VfPoint(101, 1081.25, 1980.0, 1980.0, 0.0), VfPoint(102, 1087.5, 1980.0, 1980.0, 0.0)]
+        with tempfile.TemporaryDirectory() as folder:
+            nvoc, run = self.nvoc(folder, [envelope("set-gpc-volt-lock", {"applied": True, "target": "101"})],
+                                  supervised=True, authorization=Authorization(max_lock_mv=1081.25))
+            with self.assertRaisesRegex(ControlFailure, "exceeds the authorized 1081.25 mV"):
+                nvoc.lock_point(102, curve)
+            self.assertEqual(run.call_count, 1)  # only the interface check: no write was sent
+            nvoc.lock_point(101, curve)
+            self.assertEqual(run.call_count, 2)
 
     def test_point_writes_and_locks_check_the_driver_curve(self):
         curve = [VfPoint(40, 850.0, 1700.0, 1700.0, 0.0), VfPoint(70, 1150.0, 2000.0, 2000.0, 0.0)]

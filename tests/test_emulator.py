@@ -288,6 +288,18 @@ class CampaignTests(EmulatorCase):
         with patch("oc_optimize.nvoc.platform.system", return_value="Linux"), self.assertRaises(ScanError):
             campaigns.vf_scan(args)
 
+    def test_the_top_bin_can_sit_on_a_fractional_voltage(self):
+        """Regression: the RTX 3070's stock peak is 1081.25 mV. The ceiling was cut
+        to 1081 mV, so the scan refused its own last bin and never wrote a result."""
+        curve = [[i, 806.25 if mv == 810 else mv, mhz] for i, mv, mhz in self.emu.read()["curve"]]
+        self.emu.update(curve=curve)
+        campaigns.integration_test(self.emu.args(out=self.emu.path / "gate.json"))
+        campaigns.vf_scan(self.vf_args(max_mv_scan=806.25, voltages=[806.25], offset_min_mhz=0, offset_max_mhz=15))
+        vf = json.loads((self.emu.path / "vf.json").read_text())
+        self.assertEqual([b["voltage_mv"] for b in vf["bins"]], [806.25])
+        self.assertEqual(vf["bins"][0]["confirmed_offset_mhz"], 15)
+        self.assert_stock()
+
     def test_gate_vf_vram_and_profile_validation(self):
         """The whole supervised pipeline, in order, on synthetic silicon."""
         self.emu.update(coupled_core_curve=True)

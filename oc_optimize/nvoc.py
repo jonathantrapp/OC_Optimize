@@ -72,7 +72,7 @@ class Authorization:
     memory_max_mhz: int = 0
     point_min_mhz: int = 0
     point_max_mhz: int = 0
-    max_lock_mv: int = 0
+    max_lock_mv: float = 0  # exact: driver points sit on 6.25 mV steps
 
     def __post_init__(self):
         for prefix, (low, high) in (("core", NATIVE_CORE_MHZ), ("memory", NATIVE_MEMORY_MHZ),
@@ -80,7 +80,7 @@ class Authorization:
             minimum, maximum = getattr(self, prefix + "_min_mhz"), getattr(self, prefix + "_max_mhz")
             if type(minimum) is not int or type(maximum) is not int or not low <= minimum <= 0 <= maximum <= high:
                 raise ValueError(f"{prefix} offsets must satisfy {low} <= min <= 0 <= max <= {high} MHz")
-        if type(self.max_lock_mv) is not int or not 0 <= self.max_lock_mv <= NATIVE_MAX_LOCK_MV:
+        if type(self.max_lock_mv) not in (int, float) or not 0 <= self.max_lock_mv <= NATIVE_MAX_LOCK_MV:
             raise ValueError(f"Voltage-lock ceiling must be between 0 and {NATIVE_MAX_LOCK_MV} mV")
 
     def allows(self, kind, value):

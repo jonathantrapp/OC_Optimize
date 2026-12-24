@@ -94,6 +94,17 @@ with a new `--db`. If a trial may have been interrupted, run `hardware-recover` 
 journal if necessary; recovery writes only stock values. Include the damaged file in a bug report
 only after you have checked it for personal data.
 
+## "Locking 1081.25 mV exceeds the authorized 1081 mV"
+A bug in 0.2.0-alpha.2 and earlier, fixed in the source after that release. The
+scan's voltage ceiling was cut to a whole number, so a card whose stock peak is
+fractional had its last voltage bin refused. The refusal comes before the lock
+is written, and the card is returned to stock. Resuming stops at the same bin.
+
+In an affected version, start a new scan with a whole-number ceiling below your
+stock peak: on the Optimize page open **Advanced**, untick **Stock peak** next
+to **Highest bin**, and enter a value such as 1050 mV. On the command line, use
+`--max-mv 1050`.
+
 ## Inconclusive points in a V/F or VRAM scan
 
 Each finished trial prints an outcome line, `-> passed`, `-> unstable: …` or `-> limit: …`,

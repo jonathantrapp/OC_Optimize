@@ -219,7 +219,7 @@ def vf_scan(args):
             confirm_seconds=args.confirm_seconds, max_trials=args.max_trials,
         )
         session.driver.authorization = Authorization(
-            point_min_mhz=args.offset_min_mhz, point_max_mhz=args.offset_max_mhz, max_lock_mv=int(config.max_mv))
+            point_min_mhz=args.offset_min_mhz, point_max_mhz=args.offset_max_mhz, max_lock_mv=config.max_mv)
         curve = session.driver.curve()
         points = eligible_points(curve, config.min_mv, config.max_mv)
         bins = select_bins(points, config.voltage_points, config.voltages)
