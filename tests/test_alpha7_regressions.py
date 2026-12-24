@@ -408,6 +408,53 @@ class ClockVoltageSkewTests(unittest.TestCase):
         self.assertEqual(window_voltage(s, 0), 1050.0)
 
 
+class VoltageDipTests(unittest.TestCase):
+    """Profile trial of 2026-12-24 20:52 UTC: telemetry landed in two ~50 ms load
+    pauses, so a 1999 MHz average was judged at 956 mV instead of 1018.75 mV."""
+
+    CURVE = [(956.25, 1965.0), (975.0, 1995.0), (1018.75, 2025.0)]
+
+    def samples(self, **dip):
+        steady = {"clock_mhz": 2021.0, "voltage_mv": 1018.75, "power_draw_w": 150.0, "pstate": "P0"}
+        return ([dict(steady, clock_mhz=2020.0 + i % 3) for i in range(20)]
+                + [dict(steady, voltage_mv=931.25), {**steady, "clock_mhz": 1999.0, "voltage_mv": 956.25, **dip}]
+                + [dict(steady, clock_mhz=2010.0 + i % 3) for i in range(20)])
+
+    def judge(self, samples):
+        return operating_point(samples, {"curve": self.CURVE}, None, 220.0)[1]
+
+    def test_the_peak_voltage_of_the_interval_is_the_one_the_clock_is_judged_at(self):
+        self.assertIsNone(self.judge(self.samples(voltage_peak_mv=1018.75)))
+
+    def test_without_a_measured_peak_the_reading_still_fails(self):
+        for dip in ({}, {"voltage_peak_mv": None}, {"voltage_peak_mv": 956.25}):
+            self.assertIn("above the applied V/F curve", self.judge(self.samples(**dip))[1])
+
+    def test_a_clock_above_the_curve_at_the_peak_voltage_still_fails(self):
+        self.assertIsNotNone(self.judge(self.samples(voltage_peak_mv=1018.75, clock_mhz=2041.0)))
+
+    def test_peak_is_per_interval_and_a_bad_reading_ends_it(self):
+        import time
+        from oc_optimize.voltpeak import VoltagePeak
+        level = [1018.75]
+        with VoltagePeak(lambda: level[0], .001) as peak:
+            time.sleep(.1)
+            self.assertEqual(peak.take(), 1018.75)
+            level[0] = 900.0
+            time.sleep(.1)
+            peak.take()  # may still hold a reading from before the change
+            time.sleep(.1)
+            self.assertEqual(peak.take(), 900.0)
+            level[0] = None
+            time.sleep(.1)
+            self.assertIsNone(peak.take())
+            level[0] = 1000.0
+            time.sleep(.1)
+            self.assertIsNone(peak.take())
+        with VoltagePeak(None) as peak:
+            self.assertIsNone(peak.take())
+
+
 class MemtestDurationTests(unittest.TestCase):
     """memtest_vulkan v0.5.0 ends its standard test ~280 s after launch and idles
     at its prompt; a 300 s window sampled that tail and failed P0 verification

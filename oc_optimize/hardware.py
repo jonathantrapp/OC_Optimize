@@ -29,7 +29,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from statistics import median
 
-from . import __version__, memtest, proctree, vfcurve
+from . import __version__, memtest, proctree, vfcurve, voltpeak
 from .devices import RTX_3070_FE
 from .devices import classify as classify_gpu
 from .model import ScanError
@@ -369,11 +369,15 @@ def window_voltage(samples, i):
     that tops out at 2085 MHz from 1037.5 mV). The interval reaches back to the
     previous sample, and further over readings whose clock did not refresh
     (identical value). A clock above the curve at the window's highest voltage
-    still fails."""
-    voltage, j = samples[i]["voltage_mv"], i
+    still fails. ``voltage_peak_mv``, where it was measured, is the highest
+    voltage read between the previous sample and this one (``voltpeak``)."""
+    def highest(sample):
+        return max(sample["voltage_mv"], sample.get("voltage_peak_mv") or 0)
+
+    voltage, j = highest(samples[i]), i
     while j > 0 and samples[j]["clock_mhz"] == samples[j - 1]["clock_mhz"]:
         j -= 1
-        voltage = max(voltage, samples[j]["voltage_mv"])
+        voltage = max(voltage, highest(samples[j]))
     if j > 0:
         voltage = max(voltage, samples[j - 1]["voltage_mv"])
     return voltage
@@ -925,7 +929,9 @@ class HardwareSession:
             deadline = time.monotonic() + seconds + grace
             started = time.monotonic()
             stopping = False
-            with (temp / "stdout.log").open("wb") as log, (temp / "stderr.log").open("wb") as err:
+            reader = None if getattr(self.driver, "emulated", True) else voltpeak.open_reader()
+            with ((temp / "stdout.log").open("wb") as log, (temp / "stderr.log").open("wb") as err,
+                  voltpeak.VoltagePeak(reader) as peak):
                 self.guard(record["id"])
                 if external:
                     process = memtest.start(command, temp, log, err)
@@ -947,6 +953,7 @@ class HardwareSession:
                         self.guard(record["id"])
                         sample = self.sample(cursor)
                         sample["workload"] = workload.name
+                        sample["voltage_peak_mv"] = peak.take()
                         sample["t"] = round(time.monotonic() - started, 2)
                         samples.append(sample)
                         record["samples"].append(sample)
